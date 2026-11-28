@@ -7,6 +7,7 @@ export type FacilityType =
   | 'block'
   | 'tower'
   | 'bumper'
+  | 'springtrap'
   | 'accel'
   | 'jumppad'
   | 'spike';
@@ -19,11 +20,11 @@ export type BattleMode = 'story' | 'online_rank' | 'online_code' | 'local';
 
 /**
  * Game Flow:
- * - lobby       : Pre-battle Home UI with 5 bottom tabs (Story, Map, Chara, Online, Local)
+ * - lobby       : Pre-battle Home UI with 5 bottom tabs (Map, Chara, Story, Online, Local)
  * - handoff     : Turn privacy curtain for Local 2P Pass & Play (protects Fog of War)
- * - tactics     : State A — 2D Tactical Map View (Blue circles = move range, Red circles = attack targets, Fog of War)
+ * - tactics     : State A — 10x12 2D Tactical Map View (2 AP, Overwatch Zones, Blue/Red Circles, Fog)
  * - smash_aim   : State B — Fullscreen 3D TPS Smash/Snipe View (Fan, swipe angle, parabola + reticle, timing gauge)
- * - physics     : State C — Fullscreen 3D Physics & Chain View -> returns to State A
+ * - physics     : State C — Fullscreen 3D Physics & Chain View (also runs when Trap or Overwatch triggers!)
  * - game_over   : Battle Result (Story clear / Online trophy gain / Local winner)
  */
 export type GamePhase =
@@ -46,14 +47,19 @@ export interface TimingJudgement {
 }
 
 export interface GridCoord {
-  col: number; // 0..7
-  row: number; // 0..7
+  col: number; // 0..9
+  row: number; // 0..11
+}
+
+export interface MoveStepCell extends GridCoord {
+  elevation: number;
 }
 
 export interface ReachableCell extends GridCoord {
   cost: number;
   elevation: number;
   isClimb: boolean;
+  path: MoveStepCell[];
 }
 
 export interface Vec3 {
@@ -68,7 +74,7 @@ export interface UnitSpec {
   roleLabel: string;
   detailDesc: string;
   moveRange: number;
-  attackRange: number; // 1 = melee (8-adjacent), 4 = Sniper ranged!
+  attackRange: number; // 1 = melee (8-adjacent), 4 = Sniper ranged (+1 on roof)!
   isRanged: boolean;
   radius: number;
   height: number;
@@ -101,7 +107,7 @@ export interface UnitState {
   col: number;
   row: number;
   x: number;
-  y: number; // Ground = 0, Rooftop = facility.height!
+  y: number; // Ground = 0, Rooftop = facility.height
   z: number;
   vx: number;
   vy: number;
@@ -110,6 +116,8 @@ export interface UnitState {
   alive: boolean;
   flying: boolean;
   followUpUsed: boolean;
+  overwatchReady: boolean; // Fires once per opponent turn when enemy steps into watch zone!
+  movedThisTurn: boolean;
   slamBounceBoost: boolean;
   wallHitCooldown: number;
   groundBounceCooldown: number;
@@ -129,7 +137,8 @@ export interface FacilitySpec {
   spanRows: number;
   height: number;
   blocksMovement: boolean;
-  climbable: boolean; // Units can climb onto roof by spending +1 extra move cost!
+  climbable: boolean;
+  isFloorTrap?: boolean;
   cost: number;
   maxDurability: number;
 }
@@ -153,21 +162,21 @@ export interface FacilityState {
   durability: number;
   maxDurability: number;
   animTimer: number;
-  revealedBy: Record<PlayerId, boolean>; // Fog of war: presence known, type unknown until scouted!
+  revealedBy: Record<PlayerId, boolean>;
 }
 
 export interface HalfMapPlacement {
   type: EditableFacilityType;
-  localCol: number;
-  localRow: number;
+  localCol: number; // 0..9
+  localRow: number; // 0..5
   localYaw: number;
 }
 
 export interface HalfMapPreset {
   id: string;
   name: string;
-  hqLocalCol: number;
-  hqLocalRow: number;
+  hqLocalCol: number; // 0..8
+  hqLocalRow: number; // 2..4
   items: HalfMapPlacement[];
 }
 
@@ -194,12 +203,24 @@ export interface TrajectoryResult {
   landingCell: GridCoord | null;
 }
 
+export interface OverwatchTile {
+  col: number;
+  row: number;
+  watcherId: string;
+  watcherOwner: PlayerId;
+  watcherType: UnitType;
+}
+
 export interface PhysicsEvent {
   kind:
     | 'smash'
     | 'snipe_shot'
+    | 'overwatch_snipe'
+    | 'overwatch_counter'
+    | 'spring_trap'
     | 'hq_direct_smash'
     | 'hq_crash'
+    | 'hq_shock'
     | 'hq_destroy'
     | 'anchor_stop'
     | 'wall'

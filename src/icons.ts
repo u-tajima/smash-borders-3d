@@ -103,6 +103,12 @@ export function getFacilitySvg(type: FacilityType): string {
         <rect x="9" y="8" width="26" height="7" rx="1" fill="#00ffa3"/>
         <path d="M16 26l6-6 6 6" stroke="#00ffa3" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
+    case 'springtrap':
+      return `<svg viewBox="0 0 44 44" fill="none">
+        <rect x="7" y="7" width="30" height="30" rx="4" fill="rgba(244,63,94,0.22)" stroke="#f43f5e" stroke-width="2" stroke-dasharray="4 2"/>
+        <path d="M15 31h14M16 27l12-3M16 23l12-3" stroke="#fda4af" stroke-width="2" stroke-linecap="round"/>
+        <path d="M22 19V10m-5 5l5-5 5 5" stroke="#f43f5e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>`;
     case 'accel':
       return `<svg viewBox="0 0 44 44" fill="none">
         <rect x="8" y="8" width="28" height="28" rx="3" fill="rgba(250,204,21,0.14)" stroke="#facc15" stroke-width="1.8"/>

@@ -27,6 +27,7 @@ import {
   spanToWorldCenter,
   STORY_STAGES,
   TEAM_COLORS,
+  TURN_MAX_AP,
   UNIT_SPECS,
   UNIT_TYPE_LIST,
 } from './constants';
@@ -40,12 +41,17 @@ import {
 import {
   computeHalfMapCost,
   computeReachableCells,
+  computeTeamOverwatchMap,
+  computeUnitOverwatchTiles,
   computeVisionCells,
+  evaluateMovementInterrupt,
   getAttackableTargets,
   getComboMultiplier,
   getFacilityCells,
   isEnemyUnitVisible,
+  isFlankAttack,
   PhysicsWorld,
+  reconstructMovePath,
   TurnPhysicsContext,
   updateFogOfWar,
   validateHalfMap,
@@ -60,6 +66,7 @@ import {
   HalfMapPreset,
   LobbyTab,
   MatchStats,
+  MoveStepCell,
   PhysicsEvent,
   PlayerId,
   ReachableCell,
@@ -102,10 +109,11 @@ class SmashBordersGame {
   private statusNotice = '';
 
   private activePlayer: PlayerId = 1;
+  private apRemaining = TURN_MAX_AP;
   private winner: PlayerId | null = null;
   private victoryReason: VictoryReason = 'annihilation';
 
-  // Saved Pre-Built Half-Maps & Player Deck
+  // Saved Pre-Built 10x6 Half-Maps & Player Deck
   private savedMaps: HalfMapPreset[] = loadSavedHalfMaps();
   private playerMapIdx = 0;
   private playerSquad: UnitType[] = ['tank', 'sniper', 'tricker'];
@@ -121,9 +129,9 @@ class SmashBordersGame {
   };
   private localSlotIdx = 0;
 
-  // Map Tab Editor State (8x4 Half-Board)
+  // Map Tab Editor State (10x6 Half-Board)
   private editingPreset: HalfMapPreset = structuredClone(this.savedMaps[0]);
-  private editorTool: MapEditTool = 'tower';
+  private editorTool: MapEditTool = 'springtrap';
   private editorYaw = Math.PI;
   private editorError = '';
 
@@ -132,9 +140,8 @@ class SmashBordersGame {
   private facilities: FacilityState[] = [];
   private nextEntitySeq = 1;
 
-  // State A: 2D Tactical Map View (Fog of War + Blue Move Circles + Red Attack Circles)
+  // State A: 10x12 2D Tactical Map View (2 AP, Overwatch Zones, Fog, Blue/Red Circles)
   private selectedUnitId: string | null = null;
-  private turnMovedUnitId: string | null = null;
   private reachableCells: ReachableCell[] = [];
   private attackableEnemies: UnitState[] = [];
   private attackableHq: FacilityState | null = null;
@@ -149,9 +156,12 @@ class SmashBordersGame {
   private timingVal01 = 0.5;
   private smashFiredLock = false;
   private aimHitsEnemyHq = false;
+  private aimIsFlank = false;
 
-  // State C: Fullscreen 3D Physics & Chain
+  // State C: Fullscreen 3D Physics & Chain (from Smash OR Trap/Overwatch Interrupt!)
   private turnCtx: TurnPhysicsContext | null = null;
+  private physicsEndsTurn = true;
+  private physicsBannerLabel = 'チェイン中';
   private displayCombo = 0;
   private hitStopRemaining = 0;
   private postKoDelay = -1;
@@ -216,11 +226,6 @@ class SmashBordersGame {
     return this.battleMode !== 'local';
   }
 
-  /**
-   * Returns whose perspective Fog of War should use right now:
-   * - Story / Online: always Player 1 (human)
-   * - Local Pass & Play: current `activePlayer`
-   */
   private getViewerPlayer(): PlayerId {
     return this.isCpuMatch() ? 1 : this.activePlayer;
   }
@@ -231,7 +236,6 @@ class SmashBordersGame {
     this.isMatchmaking = false;
     this.cpuThinkTimer = -1;
     this.selectedUnitId = null;
-    this.turnMovedUnitId = null;
     this.smashTarget = null;
     this.turnCtx = null;
     this.clearOverlayTags();
@@ -263,7 +267,7 @@ class SmashBordersGame {
   }
 
   // ===========================================================================
-  // Battle Initialization (Dual Pre-Built Maps + Auto-Deployed Squads + Fog)
+  // Battle Initialization (10x12 Dual Maps + Squads + Overwatch + Fog)
   // ===========================================================================
   private startBattle(opts: {
     mode: BattleMode;
@@ -282,11 +286,11 @@ class SmashBordersGame {
     this.lastTrophyDelta = null;
 
     this.activePlayer = 1;
+    this.apRemaining = TURN_MAX_AP;
     this.winner = null;
     this.units = [];
     this.facilities = [];
     this.selectedUnitId = null;
-    this.turnMovedUnitId = null;
     this.smashTarget = null;
     this.reachableCells = [];
     this.attackableEnemies = [];
@@ -306,7 +310,6 @@ class SmashBordersGame {
     this.autoDeploySquad(1, opts.p1Squad);
     this.autoDeploySquad(2, opts.p2Squad);
 
-    // Initial Fog of War update for both teams
     updateFogOfWar(1, this.units, this.facilities);
     updateFogOfWar(2, this.units, this.facilities);
 
@@ -332,7 +335,9 @@ class SmashBordersGame {
       const col =
         player === 1 ? localCol : GRID.cols - spec.spanCols - localCol;
       const row =
-        player === 1 ? 4 + localRow : 4 - spec.spanRows - localRow;
+        player === 1
+          ? GRID.halfRows + localRow
+          : GRID.halfRows - spec.spanRows - localRow;
       const yaw = player === 1 ? localYaw : localYaw + Math.PI;
       const center = spanToWorldCenter(col, row, spec.spanCols, spec.spanRows);
 
@@ -379,9 +384,9 @@ class SmashBordersGame {
       occupied.add(`${u.col},${u.row}`);
     }
 
-    // Deploy from backline first so enemy 2x2 HQ & 2x2 decoy buildings start shrouded in Fog of War!
-    const preferredCols = [3, 4, 2, 5, 1, 6, 0, 7];
-    const candidateRows = player === 1 ? [7, 6, 5] : [0, 1, 2];
+    // Backline-first deployment across 10 columns so enemy traps & 2x2 HQ stay hidden in Fog of War!
+    const preferredCols = [4, 5, 3, 6, 2, 7, 1, 8, 0, 9];
+    const candidateRows = player === 1 ? [11, 10, 9] : [0, 1, 2];
 
     for (const uType of squad) {
       let chosenCol = 0;
@@ -430,6 +435,8 @@ class SmashBordersGame {
         alive: true,
         flying: false,
         followUpUsed: false,
+        overwatchReady: true,
+        movedThisTurn: false,
         slamBounceBoost: false,
         wallHitCooldown: 0,
         groundBounceCooldown: 0,
@@ -445,19 +452,25 @@ class SmashBordersGame {
 
   private beginTurnFor(player: PlayerId): void {
     this.activePlayer = player;
+    this.apRemaining = TURN_MAX_AP;
     this.phase = 'tactics';
-    this.turnMovedUnitId = null;
     this.smashTarget = null;
     this.displayCombo = 0;
     this.scene3d.updateSmashAimVisuals(null);
 
+    const enemyPlayer: PlayerId = player === 1 ? 2 : 1;
     for (const u of this.units) {
       u.followUpUsed = false;
       u.flying = false;
+      u.movedThisTurn = false;
       u.slamBounceBoost = false;
       u.panelCooldowns = {};
       u.facilityTriggerCounts = {};
       u.unitHitCooldowns = {};
+      // Arm enemy Overwatch reactions once per turn (consumable by Tank baiting!)
+      if (u.owner === enemyPlayer && u.alive) {
+        u.overwatchReady = true;
+      }
     }
 
     updateFogOfWar(player, this.units, this.facilities);
@@ -469,7 +482,7 @@ class SmashBordersGame {
       this.reachableCells = [];
       this.attackableEnemies = [];
       this.attackableHq = null;
-      this.cpuThinkTimer = 0.65;
+      this.cpuThinkTimer = 0.55;
       this.renderUI();
       return;
     }
@@ -483,10 +496,9 @@ class SmashBordersGame {
   }
 
   // ===========================================================================
-  // State A: 2D Tactical Map Interactions (Blue Circles & Red Circles)
+  // State A: 10x12 2D Tactical Map Interactions (2 AP, Blue/Red Circles, Trap/Overwatch)
   // ===========================================================================
   private selectFriendlyUnit(unitId: string): void {
-    if (this.turnMovedUnitId && this.turnMovedUnitId !== unitId) return;
     const u = this.units.find(
       (x) => x.id === unitId && x.alive && x.owner === this.activePlayer
     );
@@ -496,9 +508,10 @@ class SmashBordersGame {
     const playerVision = computeVisionCells(this.activePlayer, this.units);
     this.visionCells = computeVisionCells(this.getViewerPlayer(), this.units);
 
-    this.reachableCells = this.turnMovedUnitId
-      ? []
-      : computeReachableCells(u, this.units, this.facilities, playerVision);
+    const canMoveThisUnit = this.apRemaining > 0 && !u.movedThisTurn;
+    this.reachableCells = canMoveThisUnit
+      ? computeReachableCells(u, this.units, this.facilities, playerVision)
+      : [];
 
     const targets = getAttackableTargets(
       u,
@@ -518,7 +531,7 @@ class SmashBordersGame {
     if (this.phase !== 'tactics') return;
     if (this.isCpuMatch() && this.activePlayer === 2) return;
 
-    // 1. Tap on an Attackable Enemy Unit (Red Circle!) -> Switch to 3D TPS Smash Screen!
+    // 1. Tap on Attackable Enemy Unit (Red Circle!) -> Enter 3D TPS Smash Screen!
     const redEnemy = this.attackableEnemies.find(
       (e) => e.col === col && e.row === row
     );
@@ -527,7 +540,7 @@ class SmashBordersGame {
       return;
     }
 
-    // 2. Tap on Attackable Enemy HQ (Red Circle!) -> Switch to 3D TPS Smash Screen!
+    // 2. Tap on Attackable Enemy HQ (Red Circle!) -> Enter 3D TPS Smash Screen!
     if (
       this.attackableHq &&
       col >= this.attackableHq.col &&
@@ -539,7 +552,7 @@ class SmashBordersGame {
       return;
     }
 
-    // 3. Tap on another Friendly Unit (before moving) -> Select that unit!
+    // 3. Tap on any Friendly Unit -> Select that unit (to move with remaining AP, rotate facing, or attack!)
     const friendlyAt = this.units.find(
       (u) =>
         u.alive &&
@@ -547,49 +560,139 @@ class SmashBordersGame {
         u.col === col &&
         u.row === row
     );
-    if (friendlyAt && !this.turnMovedUnitId) {
+    if (friendlyAt) {
       this.selectFriendlyUnit(friendlyAt.id);
       return;
     }
 
-    // 4. Tap on a Reachable Blue Circle -> Commit Move (including Rooftop Climb) & Reveal Fog!
-    if (!this.turnMovedUnitId && this.selectedUnitId) {
+    // 4. Tap on a Reachable Blue Circle -> Move along Dijkstra path (checking Spring Traps & Enemy Overwatch!)
+    if (this.apRemaining > 0 && this.selectedUnitId) {
+      const mover = this.units.find((u) => u.id === this.selectedUnitId && u.alive);
+      if (!mover || mover.movedThisTurn) return;
+
       const rc = this.reachableCells.find(
         (c) => c.cost > 0 && c.col === col && c.row === row
       );
-      if (rc) {
-        const mover = this.units.find((u) => u.id === this.selectedUnitId);
-        if (!mover) return;
+      if (!rc) return;
 
-        const prevCol = mover.col;
-        const prevRow = mover.row;
-        const pos = cellToWorld(rc.col, rc.row);
-        mover.col = rc.col;
-        mover.row = rc.row;
-        mover.x = pos.x;
-        mover.y = rc.elevation;
-        mover.z = pos.z;
-        if (rc.col !== prevCol || rc.row !== prevRow) {
-          const prevW = cellToWorld(prevCol, prevRow);
-          mover.yaw = Math.atan2(pos.x - prevW.x, pos.z - prevW.z);
-        }
+      const stepPath = reconstructMovePath(rc.col, rc.row, this.reachableCells);
+      this.executeUnitMoveWithInterrupts(mover, rc, stepPath, false);
+    }
+  }
 
-        this.turnMovedUnitId = mover.id;
-        const fogRes = updateFogOfWar(this.activePlayer, this.units, this.facilities);
-        this.visionCells = computeVisionCells(this.getViewerPlayer(), this.units);
+  private executeUnitMoveWithInterrupts(
+    mover: UnitState,
+    destCell: ReachableCell,
+    stepPath: MoveStepCell[],
+    isCpu: boolean,
+    explicitYaw?: number
+  ): boolean {
+    const interrupt = evaluateMovementInterrupt(
+      mover,
+      stepPath,
+      this.units,
+      this.facilities
+    );
 
-        if (fogRes.newlyRevealed > 0) {
-          this.pushSimpleNotice(`敵施設 ${fogRes.newlyRevealed} 件の正体を特定!`);
-        }
+    const finalStep = interrupt ? interrupt.cell : destCell;
+    const prevW = cellToWorld(mover.col, mover.row);
+    const nextW = cellToWorld(finalStep.col, finalStep.row);
 
+    mover.col = finalStep.col;
+    mover.row = finalStep.row;
+    mover.x = nextW.x;
+    mover.y = finalStep.elevation;
+    mover.z = nextW.z;
+    if (explicitYaw !== undefined && !interrupt) {
+      mover.yaw = explicitYaw;
+    } else if (
+      Math.hypot(nextW.x - prevW.x, nextW.z - prevW.z) > 0.05
+    ) {
+      mover.yaw = Math.atan2(nextW.x - prevW.x, nextW.z - prevW.z);
+    }
+
+    mover.movedThisTurn = true;
+    this.apRemaining = Math.max(0, this.apRemaining - 1);
+
+    const fogRes = updateFogOfWar(mover.owner, this.units, this.facilities);
+    updateFogOfWar(this.getViewerPlayer(), this.units, this.facilities);
+    this.visionCells = computeVisionCells(this.getViewerPlayer(), this.units);
+
+    if (!interrupt) {
+      if (!isCpu && fogRes.newlyRevealed > 0) {
+        this.pushSimpleNotice(`敵施設 ${fogRes.newlyRevealed} 件を特定!`);
+      }
+      if (!isCpu) {
         this.selectFriendlyUnit(mover.id);
       }
+      return false; // No interrupt
     }
+
+    // TRAP OR OVERWATCH TRIGGERED!! Enter 3D Physics with Defender as `ctx.activePlayer`!
+    const defenderPlayer: PlayerId = mover.owner === 1 ? 2 : 1;
+    // Reset defender's ally followUpUsed so defender teammates (Tricker aerial / Sniper laser) can chain off the trap!
+    for (const u of this.units) {
+      if (u.owner === defenderPlayer) u.followUpUsed = false;
+    }
+
+    this.turnCtx = {
+      activePlayer: defenderPlayer,
+      attackerId:
+        interrupt.kind === 'overwatch' ? interrupt.watcher.id : 'trap_trigger',
+      combo: 0,
+      turnElapsed: 0,
+      followUpsThisTurn: 0,
+    };
+
+    let initEvents: PhysicsEvent[] = [];
+    const viewer = this.getViewerPlayer();
+    if (interrupt.kind === 'spring_trap') {
+      this.physicsBannerLabel = mover.isAnchor
+        ? '重装甲でバネ罠を耐えた!'
+        : interrupt.trap.owner === viewer
+        ? '味方のバネ罠が作動!!'
+        : '敵のバネ罠が作動!!';
+      initEvents = this.physics.triggerSpringTrapOnMover(
+        mover,
+        interrupt.trap,
+        this.facilities,
+        this.turnCtx
+      );
+    } else {
+      const watcherIsFriendly = interrupt.watcher.owner === viewer;
+      this.physicsBannerLabel = mover.isAnchor
+        ? '重装甲で迎撃を受け止めた!'
+        : watcherIsFriendly
+        ? interrupt.watcher.type === 'sniper'
+          ? '味方スナイパー迎撃!!'
+          : '味方パワー正面カウンター!!'
+        : interrupt.watcher.type === 'sniper'
+        ? '敵スナイパー迎撃!!'
+        : '敵パワー正面カウンター!!';
+      initEvents = this.physics.triggerOverwatchOnMover(
+        interrupt.watcher,
+        mover,
+        this.facilities,
+        this.turnCtx
+      );
+    }
+
+    // Trap/Overwatch interrupt does NOT prematurely end the turn — player/CPU keeps remaining AP!
+    this.physicsEndsTurn = false;
+    this.phase = 'physics';
+    this.displayCombo = 0;
+    this.scene3d.updateSmashAimVisuals(null);
+    this.scene3d.cameraLocked = false;
+    this.scene3d.setOverviewMode(this.getViewerPlayer(), false);
+
+    this.handlePhysicsEvents(initEvents);
+    this.renderUI();
+    return true;
   }
 
   private rotateSelectedUnit(deltaRad: number): void {
     if (this.phase !== 'tactics' || !this.selectedUnitId) return;
-    const u = this.units.find((x) => x.id === this.selectedUnitId);
+    const u = this.units.find((x) => x.id === this.selectedUnitId && x.alive);
     if (!u) return;
     u.yaw += deltaRad;
     this.renderUI();
@@ -609,47 +712,74 @@ class SmashBordersGame {
   }
 
   // ===========================================================================
-  // CPU Turn Execution (Story Mode & Online Mode)
+  // CPU 2-AP Turn Execution (Story Mode & Online Mode)
   // ===========================================================================
-  private executeCpuTurn(): void {
+  private executeCpuStep(): void {
+    if (this.apRemaining <= 0) {
+      this.matchStats.turnsPlayed += 1;
+      this.beginTurnFor(1);
+      return;
+    }
+
     const plan = chooseCpuAction(
       2,
       this.cpuDifficulty,
       this.units,
       this.facilities,
-      this.physics
+      this.physics,
+      true
     );
     if (!plan) {
+      this.matchStats.turnsPlayed += 1;
       this.beginTurnFor(1);
       return;
     }
 
     const cpuUnit = this.units.find((u) => u.id === plan.unitId && u.alive);
     if (!cpuUnit) {
-      this.beginTurnFor(1);
-      return;
-    }
-
-    const pos = cellToWorld(plan.destCol, plan.destRow);
-    cpuUnit.col = plan.destCol;
-    cpuUnit.row = plan.destRow;
-    cpuUnit.x = pos.x;
-    cpuUnit.y = plan.destElev;
-    cpuUnit.z = pos.z;
-    cpuUnit.yaw = plan.facingYaw;
-
-    updateFogOfWar(2, this.units, this.facilities);
-    this.visionCells = computeVisionCells(1, this.units);
-
-    if (!plan.attackTarget) {
       this.matchStats.turnsPlayed += 1;
       this.beginTurnFor(1);
       return;
     }
 
-    // CPU fires a Smash / Snipe -> transition into 3D Physics View so P1 sees the action!
+    const destRc: ReachableCell = {
+      col: plan.destCol,
+      row: plan.destRow,
+      cost: plan.stepPath.length,
+      elevation: plan.destElev,
+      isClimb: plan.destElev > 0.5,
+      path: plan.stepPath,
+    };
+
+    const interrupted = this.executeUnitMoveWithInterrupts(
+      cpuUnit,
+      destRc,
+      plan.stepPath,
+      true,
+      plan.facingYaw
+    );
+    if (interrupted) {
+      // 3D Physics is now playing P1's trap/Overwatch hit on CPU!
+      return;
+    }
+
+    if (!plan.attackTarget) {
+      // Pure positioning/scouting AP spent: take 2nd AP if available!
+      if (this.apRemaining > 0) {
+        this.cpuThinkTimer = 0.45;
+        this.renderUI();
+      } else {
+        this.matchStats.turnsPlayed += 1;
+        this.beginTurnFor(1);
+      }
+      return;
+    }
+
+    // CPU launches a Smash / Snipe -> Fullscreen 3D Physics View!
     this.selectedUnitId = cpuUnit.id;
     this.smashTarget = plan.attackTarget;
+    this.physicsEndsTurn = true;
+    this.physicsBannerLabel = `${this.rivalLabel} アタック!`;
     this.turnCtx = {
       activePlayer: 2,
       attackerId: cpuUnit.id,
@@ -681,6 +811,8 @@ class SmashBordersGame {
           plan.aimYaw,
           plan.timing,
           this.turnCtx,
+          this.units,
+          this.facilities,
           false
         );
       }
@@ -707,6 +839,14 @@ class SmashBordersGame {
     this.timingVal01 = 0.3;
     this.smashFiredLock = false;
     this.aimHitsEnemyHq = false;
+    this.aimIsFlank = false;
+
+    if (target.kind === 'unit') {
+      const enemy = this.units.find((u) => u.id === target.unitId);
+      if (enemy) {
+        this.aimIsFlank = isFlankAttack(attacker.x, attacker.z, enemy);
+      }
+    }
 
     this.scene3d.cameraLocked = true;
     this.refreshSmashAimVisuals();
@@ -808,9 +948,11 @@ class SmashBordersGame {
       const badge = this.uiRoot.querySelector('.phase-label');
       if (badge) {
         badge.textContent = this.aimHitsEnemyHq
-          ? '本丸クラッシュ軌道!'
+          ? '本丸クラッシュ軌道!!'
+          : this.aimIsFlank
+          ? '裏取り FLANK +30%!'
           : attacker.isRanged
-          ? '狙撃スマッシュ調整'
+          ? '遠距離スナイプ調整'
           : '左右スワイプで角度調整';
       }
     }
@@ -837,6 +979,8 @@ class SmashBordersGame {
     this.smashFiredLock = true;
     const timing = evaluateTimingGauge(this.timingVal01);
 
+    this.physicsEndsTurn = true;
+    this.physicsBannerLabel = 'チェイン中';
     this.turnCtx = {
       activePlayer: this.activePlayer,
       attackerId: attacker.id,
@@ -864,6 +1008,8 @@ class SmashBordersGame {
         angles.aimYaw,
         timing,
         this.turnCtx,
+        this.units,
+        this.facilities,
         false
       );
     }
@@ -931,7 +1077,7 @@ class SmashBordersGame {
     if (this.phase === 'tactics' && this.cpuThinkTimer >= 0) {
       this.cpuThinkTimer -= dt;
       if (this.cpuThinkTimer < 0) {
-        this.executeCpuTurn();
+        this.executeCpuStep();
       }
     }
 
@@ -949,20 +1095,27 @@ class SmashBordersGame {
         ? this.smashTarget.unitId
         : null;
 
+    const forceVisibleUnitIds = new Set<string>();
+    if (this.phase === 'physics') {
+      if (this.turnCtx?.attackerId) forceVisibleUnitIds.add(this.turnCtx.attackerId);
+      for (const g of this.settleGlides) forceVisibleUnitIds.add(g.unit.id);
+    }
+
     this.scene3d.syncAndRender(
       dt,
       this.units,
       this.facilities,
       viewer,
-      this.activePlayer,
+      this.turnCtx?.activePlayer ?? this.activePlayer,
       this.visionCells,
       this.selectedUnitId,
       targetedUnitId,
       null,
-      this.phase
+      this.phase,
+      forceVisibleUnitIds
     );
 
-    this.updateWorldHpTags();
+    this.updateWorldHpTags(forceVisibleUnitIds);
   }
 
   private updateTimingGaugeDOM(): void {
@@ -1022,8 +1175,8 @@ class SmashBordersGame {
       return;
     }
 
-    // Ensure at least 0.68s of 3D impact showcase even on direct HQ hits or 1-hit KOs!
-    if (allSettled && this.turnCtx.turnElapsed >= 0.68) {
+    // Ensure at least 0.72s of 3D impact showcase even on direct HQ hits or 1-hit KOs
+    if (allSettled && this.turnCtx.turnElapsed >= 0.72) {
       this.settleGlides = this.physics.settleFlyingUnitsToGrid(
         this.units,
         this.facilities,
@@ -1060,20 +1213,34 @@ class SmashBordersGame {
     if (events.length === 0) return;
 
     let comboChanged = false;
+    const ctxPlayer = this.turnCtx?.activePlayer ?? this.activePlayer;
+    const viewer = this.getViewerPlayer();
     for (const ev of events) {
-      this.scene3d.spawnEventVfx(ev);
+      // Fog protection: never leak an unrevealed enemy HQ's 3D world position via CORE SHOCK!
+      let hideWorldEffect = false;
+      if (ev.kind === 'hq_shock' && ev.targetFacilityId) {
+        const hq = this.facilities.find((f) => f.id === ev.targetFacilityId);
+        if (hq && hq.owner !== viewer && !hq.revealedBy[viewer]) {
+          hideWorldEffect = true;
+          this.pushSimpleNotice(`撃破連動で敵本丸に衝撃 -${ev.damage ?? 350}!`);
+        }
+      }
+
+      if (!hideWorldEffect) {
+        this.scene3d.spawnEventVfx(ev);
+      }
       if (ev.hitStopSec && ev.hitStopSec > this.hitStopRemaining) {
         this.hitStopRemaining = ev.hitStopSec;
       }
       if (ev.combo && ev.combo > this.displayCombo) {
         this.displayCombo = ev.combo;
         comboChanged = true;
-        if (this.activePlayer === 1 && ev.combo > this.matchStats.maxCombo) {
+        if (ctxPlayer === 1 && ev.combo > this.matchStats.maxCombo) {
           this.matchStats.maxCombo = ev.combo;
         }
       }
-      if (this.activePlayer === 1) {
-        if (ev.kind === 'hq_crash' || ev.kind === 'hq_destroy') {
+      if (ctxPlayer === 1) {
+        if (ev.kind === 'hq_crash') {
           this.matchStats.hqCrashHits += 1;
         }
         if (ev.kind === 'ko') {
@@ -1081,12 +1248,12 @@ class SmashBordersGame {
           if (ev.spikeKo) this.matchStats.spikeKos += 1;
         }
       }
-      if (ev.label || ev.damage !== undefined) {
+      if (!hideWorldEffect && (ev.label || ev.damage !== undefined)) {
         this.spawnPopup(ev);
       }
     }
 
-    if (this.turnCtx && this.activePlayer === 1) {
+    if (this.turnCtx && ctxPlayer === 1) {
       this.matchStats.currentTurnFollowUps = this.turnCtx.followUpsThisTurn;
       if (this.turnCtx.followUpsThisTurn > this.matchStats.totalFollowUpsInBestTurn) {
         this.matchStats.totalFollowUpsInBestTurn = this.turnCtx.followUpsThisTurn;
@@ -1100,9 +1267,10 @@ class SmashBordersGame {
   }
 
   private finishPhysicsTurn(): void {
-    this.matchStats.turnsPlayed += 1;
     updateFogOfWar(1, this.units, this.facilities);
     updateFogOfWar(2, this.units, this.facilities);
+    this.visionCells = computeVisionCells(this.getViewerPlayer(), this.units);
+    this.turnCtx = null;
 
     const check = this.checkVictoryState();
     if (check) {
@@ -1110,6 +1278,43 @@ class SmashBordersGame {
       return;
     }
 
+    // If this 3D physics sequence was a Trap / Overwatch interrupt mid-turn, resume current player's turn!
+    if (!this.physicsEndsTurn) {
+      this.phase = 'tactics';
+      this.displayCombo = 0;
+      for (const u of this.units) {
+        u.panelCooldowns = {};
+        u.facilityTriggerCounts = {};
+        u.unitHitCooldowns = {};
+        u.followUpUsed = false;
+      }
+
+      if (this.isCpuMatch() && this.activePlayer === 2) {
+        if (this.apRemaining > 0) {
+          this.cpuThinkTimer = 0.55;
+          this.renderUI();
+        } else {
+          this.matchStats.turnsPlayed += 1;
+          this.beginTurnFor(1);
+        }
+        return;
+      }
+
+      // Human player resumes with remaining AP (e.g., Tank soaked Overwatch, now flank with 2nd unit!)
+      const nextUnmoved =
+        this.units.find(
+          (u) => u.alive && u.owner === this.activePlayer && !u.movedThisTurn
+        ) ?? this.units.find((u) => u.alive && u.owner === this.activePlayer);
+      if (nextUnmoved) {
+        this.selectFriendlyUnit(nextUnmoved.id);
+      } else {
+        this.renderUI();
+      }
+      return;
+    }
+
+    // Normal Smash Attack ended the turn
+    this.matchStats.turnsPlayed += 1;
     const nextPlayer: PlayerId = this.activePlayer === 1 ? 2 : 1;
     if (this.battleMode === 'local') {
       this.activePlayer = nextPlayer;
@@ -1126,7 +1331,6 @@ class SmashBordersGame {
     this.phase = 'game_over';
     this.postKoDelay = -1;
 
-    // Reveal full board on game over
     for (const f of this.facilities) {
       f.revealedBy[1] = true;
       f.revealedBy[2] = true;
@@ -1184,7 +1388,7 @@ class SmashBordersGame {
     this.hqTagEls.clear();
   }
 
-  private updateWorldHpTags(): void {
+  private updateWorldHpTags(forceVisibleUnitIds: Set<string> = new Set()): void {
     const show3DTags = this.phase === 'smash_aim' || this.phase === 'physics';
     const viewer = this.getViewerPlayer();
 
@@ -1218,7 +1422,9 @@ class SmashBordersGame {
       const visibleToViewer =
         u.owner === viewer ||
         u.flying ||
+        u.lungeTimer > 0 ||
         u.id === targetedUnitId ||
+        forceVisibleUnitIds.has(u.id) ||
         this.visionCells.has(`${u.col},${u.row}`);
 
       if (!visibleToViewer) {
@@ -1355,7 +1561,7 @@ class SmashBordersGame {
   }
 
   // ===========================================================================
-  // UI Rendering: Lobby (5 Bottom Tabs), 2D Tactical Map, 3D Smash, Result
+  // UI Rendering
   // ===========================================================================
   private renderUI(): void {
     if (this.phase === 'lobby') {
@@ -1380,9 +1586,6 @@ class SmashBordersGame {
     this.renderToastStack();
   }
 
-  // ---------------------------------------------------------------------------
-  // 1. Pre-Battle Clash Royale-Style Home Lobby (5 Bottom Tabs)
-  // ---------------------------------------------------------------------------
   private renderLobbyUI(): void {
     const save = loadSaveData();
     const activeMap = this.savedMaps[this.playerMapIdx];
@@ -1456,13 +1659,13 @@ class SmashBordersGame {
         lyaw: number
       ) => {
         const spec = FACILITY_SPECS[type];
-        const leftPct = (lc / 8) * 100;
-        const topPct = (lr / 4) * 100;
-        const wPct = (spec.spanCols / 8) * 100;
-        const hPct = (spec.spanRows / 4) * 100;
+        const leftPct = (lc / GRID.cols) * 100;
+        const topPct = (lr / GRID.halfRows) * 100;
+        const wPct = (spec.spanCols / GRID.cols) * 100;
+        const hPct = (spec.spanRows / GRID.halfRows) * 100;
         const deg = Math.round(((Math.PI - lyaw) * 180) / Math.PI);
         const rotStyle =
-          type === 'bumper' || type === 'accel'
+          type === 'bumper' || type === 'accel' || type === 'springtrap'
             ? `transform: rotate(${deg}deg);`
             : '';
         facOverlays.push(`
@@ -1482,8 +1685,8 @@ class SmashBordersGame {
       }
 
       const gridCells: string[] = [];
-      for (let lr = 0; lr < 4; lr++) {
-        for (let lc = 0; lc < 8; lc++) {
+      for (let lr = 0; lr < GRID.halfRows; lr++) {
+        for (let lc = 0; lc < GRID.cols; lc++) {
           gridCells.push(`
             <button
               class="hm-cell ${lr === 0 ? 'front-row' : ''}"
@@ -1515,7 +1718,7 @@ class SmashBordersGame {
           </div>
 
           <div class="editor-status-bar">
-            <span>コスト <strong style="color:${cost > MAP_BUDGET_MAX ? '#f87171' : '#38bdf8'}">${cost} / ${MAP_BUDGET_MAX}</strong></span>
+            <span>10×6 陣地コスト <strong style="color:${cost > MAP_BUDGET_MAX ? '#f87171' : '#38bdf8'}">${cost} / ${MAP_BUDGET_MAX}</strong></span>
             <span style="color:${val.valid ? '#34d399' : '#f87171'}">${
               this.editorError || (val.valid ? '自動保存済・出撃可' : val.reason)
             }</span>
@@ -1529,21 +1732,21 @@ class SmashBordersGame {
           </div>
 
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span style="font-size:11px;color:var(--text-sub);font-weight:700;">大型ビル・高台ビルは屋上に登頂可能</span>
-            <button class="float-btn" style="height:36px;padding:0 11px;" data-act="editor-rotate">
-              ${ICONS.rotateRight}<span>向き回転</span>
+            <span style="font-size:11px;color:var(--text-sub);font-weight:700;">同じ施設を再タップで90°回転</span>
+            <button class="float-btn" style="height:34px;padding:0 10px;" data-act="editor-rotate">
+              ${ICONS.rotateRight}<span>配置向き回転</span>
             </button>
           </div>
 
           <div class="editor-palette">
             <button class="tool-card-btn ${this.editorTool === 'hq' ? 'selected' : ''}" data-act="editor-tool" data-tool="hq">
-              ${getFacilitySvg('hq')}<span>本丸移動</span>
+              ${getFacilitySvg('hq')}<span>本丸</span>
             </button>
             ${EDITABLE_FACILITY_LIST.map((ft) => {
               const sp = FACILITY_SPECS[ft];
               return `
                 <button class="tool-card-btn ${this.editorTool === ft ? 'selected' : ''}" data-act="editor-tool" data-tool="${ft}">
-                  ${getFacilitySvg(ft)}<span>${sp.name.slice(0, 4)}(${sp.cost})</span>
+                  ${getFacilitySvg(ft)}<span>${sp.name.slice(0, 3)}(${sp.cost})</span>
                 </button>
               `;
             }).join('')}
@@ -1650,7 +1853,7 @@ class SmashBordersGame {
           <div class="online-card">
             <div>
               <div class="orb-title">防衛コード共有対戦</div>
-              <div class="orb-sub">自分のマップ＆編成をコード化してフレンドと対戦</div>
+              <div class="orb-sub">自分の10×6マップ＆編成をコード化してフレンドと対戦</div>
             </div>
             <div class="code-box-row">
               <input name="my-defense-code" class="code-input" type="text" readonly value="${myCode}" aria-label="自分の防衛コード" />
@@ -1664,7 +1867,7 @@ class SmashBordersGame {
                 name="friend-defense-code"
                 class="code-input"
                 type="text"
-                placeholder="相手の防衛コード (SB3-...)"
+                placeholder="相手の防衛コード (SB4-...)"
                 value="${this.friendCodeInput}"
                 aria-label="相手の防衛コード入力"
               />
@@ -1681,7 +1884,6 @@ class SmashBordersGame {
         </div>
       `;
     } else {
-      // Local 1v1 Pass & Play Tab
       const p = this.localEditPlayer;
       const curSquad = this.localSquads[p];
       const curMapIdx = this.localMaps[p];
@@ -1973,8 +2175,8 @@ class SmashBordersGame {
         candidate.items.splice(idx, 1);
       }
     } else if (this.editorTool === 'hq') {
-      const hqC = clamp(lc, 0, 6);
-      const hqR = clamp(lr, 1, 2);
+      const hqC = clamp(lc, 0, GRID.cols - 2);
+      const hqR = clamp(lr, 2, GRID.halfRows - 2);
       candidate.items = candidate.items.filter((it) => {
         const sp = FACILITY_SPECS[it.type];
         const overlapC = it.localCol < hqC + 2 && it.localCol + sp.spanCols > hqC;
@@ -1985,10 +2187,9 @@ class SmashBordersGame {
       candidate.hqLocalRow = hqR;
     } else {
       const spec = FACILITY_SPECS[this.editorTool];
-      const placeC = clamp(lc, 0, 8 - spec.spanCols);
-      const placeR = clamp(lr, 0, 4 - spec.spanRows);
+      const placeC = clamp(lc, 0, GRID.cols - spec.spanCols);
+      const placeR = clamp(lr, 0, GRID.halfRows - spec.spanRows);
 
-      // Tap existing same-cell facility to rotate it!
       const existingSame = candidate.items.find(
         (it) =>
           it.type === this.editorTool &&
@@ -1998,7 +2199,6 @@ class SmashBordersGame {
       if (existingSame) {
         existingSame.localYaw += Math.PI / 2;
       } else {
-        // Remove overlapping non-HQ items first
         candidate.items = candidate.items.filter((it) => {
           const sp = FACILITY_SPECS[it.type];
           const ovC =
@@ -2032,9 +2232,6 @@ class SmashBordersGame {
     this.renderUI();
   }
 
-  // ---------------------------------------------------------------------------
-  // 2. Local Pass & Play Turn Handoff Curtain (Protects Fog of War!)
-  // ---------------------------------------------------------------------------
   private renderHandoffUI(): void {
     const p = this.activePlayer;
     this.uiRoot.innerHTML = `
@@ -2057,32 +2254,51 @@ class SmashBordersGame {
   }
 
   // ---------------------------------------------------------------------------
-  // 3. State A: 2D Tactical Map View (8x8 Icon Map + Blue/Red Circles + Fog)
+  // State A: 10x12 2D Tactical Map View (2 AP, Overwatch Zones, Blue/Red Circles)
   // ---------------------------------------------------------------------------
   private renderTactics2DMapUI(): void {
     const viewer = this.getViewerPlayer();
-    const flip = viewer === 2; // P2 in Local mode sees own base at bottom too!
+    const enemyOfViewer: PlayerId = viewer === 1 ? 2 : 1;
+    const flip = viewer === 2;
 
     const toDisplayCoord = (col: number, row: number) => ({
-      dc: flip ? 7 - col : col,
-      dr: flip ? 7 - row : row,
+      dc: flip ? GRID.cols - 1 - col : col,
+      dr: flip ? GRID.rows - 1 - row : row,
     });
 
     const p1Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 1);
     const p2Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 2);
 
-    // Build 2D Facility Overlays (Own + Revealed Enemy + [?] Unrevealed Enemy!)
+    // Compute visible Enemy Overwatch Threat Zones & Selected Ally Overwatch Preview!
+    const enemyOwMap = computeTeamOverwatchMap(
+      enemyOfViewer,
+      this.units,
+      this.facilities,
+      { viewer, visionCells: this.visionCells }
+    );
+    const allyOwPreviewKeys = new Set<string>();
+    const selUnit = this.units.find(
+      (u) => u.id === this.selectedUnitId && u.alive && u.owner === viewer
+    );
+    if (selUnit && (selUnit.type === 'sniper' || selUnit.type === 'power')) {
+      const previewUnit = { ...selUnit, overwatchReady: true };
+      for (const t of computeUnitOverwatchTiles(previewUnit, this.facilities, viewer)) {
+        allyOwPreviewKeys.add(`${t.col},${t.row}`);
+      }
+    }
+
+    // Build 2D Facility Overlays
     const facHtmlList: string[] = [];
     for (const f of this.facilities) {
       if (f.durability <= 0 && f.type !== 'hq') continue;
       const isKnown = f.owner === viewer || f.revealedBy[viewer];
 
-      const topLeftCol = flip ? 8 - (f.col + f.spanCols) : f.col;
-      const topLeftRow = flip ? 8 - (f.row + f.spanRows) : f.row;
-      const leftPct = (topLeftCol / 8) * 100;
-      const topPct = (topLeftRow / 8) * 100;
-      const wPct = (f.spanCols / 8) * 100;
-      const hPct = (f.spanRows / 8) * 100;
+      const topLeftCol = flip ? GRID.cols - (f.col + f.spanCols) : f.col;
+      const topLeftRow = flip ? GRID.rows - (f.row + f.spanRows) : f.row;
+      const leftPct = (topLeftCol / GRID.cols) * 100;
+      const topPct = (topLeftRow / GRID.rows) * 100;
+      const wPct = (f.spanCols / GRID.cols) * 100;
+      const hPct = (f.spanRows / GRID.rows) * 100;
 
       if (!isKnown) {
         facHtmlList.push(`
@@ -2096,7 +2312,7 @@ class SmashBordersGame {
         const viewYaw = flip ? f.yaw + Math.PI : f.yaw;
         const deg = Math.round(((Math.PI - viewYaw) * 180) / Math.PI);
         const rotStyle =
-          f.type === 'bumper' || f.type === 'accel'
+          f.type === 'bumper' || f.type === 'accel' || f.type === 'springtrap'
             ? `transform: rotate(${deg}deg);`
             : '';
         const hqHpBar =
@@ -2105,7 +2321,7 @@ class SmashBordersGame {
             : '';
         facHtmlList.push(`
           <div class="map2d-fac" style="left:${leftPct}%;top:${topPct}%;width:${wPct}%;height:${hPct}%;">
-            <div class="map2d-fac-inner ${f.type === 'hq' ? `hq p${f.owner}` : ''} ${f.climbable ? 'climbable' : ''}">
+            <div class="map2d-fac-inner ${f.type === 'hq' ? `hq p${f.owner}` : ''} ${f.climbable ? 'climbable' : ''} ${f.type === 'springtrap' ? 'springtrap' : ''}">
               <div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;${rotStyle}">
                 ${getFacilitySvg(f.type)}
               </div>
@@ -2116,7 +2332,7 @@ class SmashBordersGame {
       }
     }
 
-    // Build 2D Unit Icons (Friendly + Visible Enemy Only!)
+    // Build 2D Unit Icons
     const unitHtmlList: string[] = [];
     for (const u of this.units) {
       if (!u.alive) continue;
@@ -2132,7 +2348,7 @@ class SmashBordersGame {
       unitHtmlList.push(`
         <div
           class="map2d-unit p${u.owner} ${isSelected ? 'selected' : ''}"
-          style="left:${dc * 12.5}%;top:${dr * 12.5}%;"
+          style="left:${(dc / GRID.cols) * 100}%;top:${(dr / GRID.rows) * 100}%;"
         >
           <div class="map2d-unit-badge">
             <div class="map2d-unit-dir" style="transform: rotate(${unitDeg}deg);"></div>
@@ -2146,7 +2362,7 @@ class SmashBordersGame {
       `);
     }
 
-    // Build 64 Interactive Grid Buttons with Blue Move Circles & Red Attack Circles!
+    // Build 120 Interactive Grid Cells (10x12)
     const reachMap = new Map<string, ReachableCell>();
     for (const rc of this.reachableCells) {
       if (rc.cost > 0) reachMap.set(`${rc.col},${rc.row}`, rc);
@@ -2163,14 +2379,23 @@ class SmashBordersGame {
     }
 
     const cellBtns: string[] = [];
-    for (let dr = 0; dr < 8; dr++) {
-      for (let dc = 0; dc < 8; dc++) {
-        const col = flip ? 7 - dc : dc;
-        const row = flip ? 7 - dr : dr;
+    for (let dr = 0; dr < GRID.rows; dr++) {
+      for (let dc = 0; dc < GRID.cols; dc++) {
+        const col = flip ? GRID.cols - 1 - dc : dc;
+        const row = flip ? GRID.rows - 1 - dr : dr;
         const key = `${col},${row}`;
         const inVision = this.visionCells.has(key);
         const blue = reachMap.get(key);
         const isRed = redTargetKeys.has(key);
+
+        const enemyOw = enemyOwMap.get(key);
+        const owClass = enemyOw
+          ? enemyOw.some((o) => o.watcherType === 'sniper')
+            ? 'ow-enemy-sniper'
+            : 'ow-enemy-power'
+          : allyOwPreviewKeys.has(key)
+          ? 'ow-ally-preview'
+          : '';
 
         let markerHtml = '';
         let labelDesc = `マップマス ${col},${row}`;
@@ -2188,7 +2413,7 @@ class SmashBordersGame {
 
         cellBtns.push(`
           <button
-            class="map2d-cell-btn ${(col + row) % 2 === 0 ? 'even' : ''} ${inVision ? '' : 'fogged'}"
+            class="map2d-cell-btn ${(col + row) % 2 === 0 ? 'even' : ''} ${inVision ? '' : 'fogged'} ${owClass}"
             data-map-col="${col}"
             data-map-row="${row}"
             aria-label="${labelDesc}"
@@ -2204,28 +2429,39 @@ class SmashBordersGame {
       (u) => u.alive && u.owner === this.activePlayer
     );
 
+    const apPipsHtml = isCpuThinking
+      ? ''
+      : `<div class="ap-pips" aria-label="残り行動ポイント ${this.apRemaining}">
+          <span>AP</span>
+          <span class="ap-dot ${this.apRemaining >= 1 ? 'filled' : ''}"></span>
+          <span class="ap-dot ${this.apRemaining >= 2 ? 'filled' : ''}"></span>
+        </div>`;
+
     const hintMsg = this.statusNotice
       ? this.statusNotice
       : isCpuThinking
       ? `${this.rivalLabel} 思考中...`
       : redTargetKeys.size > 0
-      ? '赤丸タップで3Dスマッシュ画面へ! / 青丸で移動'
-      : this.turnMovedUnitId
-      ? '移動完了 — 向きを整えて待機でターン終了'
-      : '青丸で移動・屋上登頂(移動+1) / 視界内の敵・本丸に赤丸表示';
+      ? '赤丸タップで3Dスマッシュ! 側面・背面ならFLANK +30%'
+      : this.apRemaining > 0
+      ? '2体まで移動可 / 敵の赤枠(迎撃)はタンクで踏むか裏へ回り込め'
+      : '移動AP消費済 — 迎撃向きを整えて待機でターン終了';
 
     this.uiRoot.innerHTML = `
       <div class="tactics-2d-screen">
         <div class="tactics-topbar">
-          <div class="turn-pill p${this.activePlayer}">
-            ${isCpuThinking ? this.rivalLabel : `P${this.activePlayer} TURN`}
+          <div style="display:flex;align-items:center;gap:5px;">
+            <div class="turn-pill p${this.activePlayer}">
+              ${isCpuThinking ? this.rivalLabel : `P${this.activePlayer}`}
+            </div>
+            ${apPipsHtml}
           </div>
           <div class="hq-versus-pill">
-            <span style="color:var(--p1)">P1本丸 ${
+            <span style="color:var(--p1)">P1 ${
               p1Hq && (viewer === 1 || p1Hq.revealedBy[viewer]) ? p1Hq.durability : '???'
             }</span>
             <span style="color:#64748b">/</span>
-            <span style="color:var(--p2)">${this.isCpuMatch() ? this.rivalLabel : 'P2'}本丸 ${
+            <span style="color:var(--p2)">${this.isCpuMatch() ? '敵' : 'P2'} ${
               p2Hq && (viewer === 2 || p2Hq.revealedBy[viewer]) ? p2Hq.durability : '???'
             }</span>
           </div>
@@ -2251,14 +2487,10 @@ class SmashBordersGame {
                   : friendlyUnits
                       .map((u) => {
                         const sel = u.id === this.selectedUnitId;
-                        const lockedOut =
-                          Boolean(this.turnMovedUnitId) &&
-                          this.turnMovedUnitId !== u.id;
                         return `
                           <button
-                            class="unit-pill ${sel ? `selected p${this.activePlayer}` : ''}"
+                            class="unit-pill ${sel ? `selected p${this.activePlayer}` : ''} ${u.movedThisTurn ? 'moved-done' : ''}"
                             data-sel-unit="${u.id}"
-                            ${lockedOut ? 'disabled' : ''}
                             aria-label="${UNIT_SPECS[u.type].name}を選択"
                           >
                             <div class="unit-pill-avatar" style="color:${TEAM_COLORS[this.activePlayer].hex};">${getUnitAvatarHtml(u.type)}</div>
@@ -2318,24 +2550,23 @@ class SmashBordersGame {
       ?.addEventListener('click', () => this.enterLobby());
   }
 
-  // ---------------------------------------------------------------------------
-  // 4. State B (Fullscreen 3D TPS Smash) & State C (3D Physics) & Result Modal
-  // ---------------------------------------------------------------------------
   private render3DBattleOverlayUI(): void {
-    const p = this.activePlayer;
+    const p = this.turnCtx?.activePlayer ?? this.activePlayer;
     const attacker = this.units.find((u) => u.id === this.selectedUnitId);
 
     const phaseLabel =
       this.phase === 'smash_aim'
         ? this.smashTarget?.kind === 'hq'
-          ? '本丸ダイレクト攻撃!'
+          ? '本丸ダイレクト攻撃(装甲硬)'
           : this.aimHitsEnemyHq
-          ? '本丸クラッシュ軌道!'
+          ? '本丸クラッシュ軌道!!'
+          : this.aimIsFlank
+          ? '裏取り FLANK +30%!'
           : attacker?.isRanged
           ? '遠距離スナイプ調整'
           : '左右スワイプで角度調整'
         : this.phase === 'physics'
-        ? 'チェイン中'
+        ? this.physicsBannerLabel
         : '決着';
 
     const topRightHtml =

@@ -3,16 +3,21 @@ import {
   DEFAULT_HALF_MAPS,
   EDITABLE_FACILITY_LIST,
   evaluateTimingGauge,
+  GRID,
   STORY_STAGES,
   UNIT_SPECS,
   UNIT_TYPE_LIST,
 } from './constants';
 import {
   computeReachableCells,
+  computeTeamOverwatchMap,
   computeVisionCells,
   getAttackableTargets,
+  getFacilityAtCell,
   getFacilityCells,
+  isFlankAttack,
   PhysicsWorld,
+  reconstructMovePath,
   validateHalfMap,
 } from './physics';
 import {
@@ -20,6 +25,7 @@ import {
   FacilityState,
   HalfMapPlacement,
   HalfMapPreset,
+  MoveStepCell,
   PlayerId,
   SmashTarget,
   TimingJudgement,
@@ -32,6 +38,7 @@ export interface CpuTurnPlan {
   destCol: number;
   destRow: number;
   destElev: number;
+  stepPath: MoveStepCell[];
   facingYaw: number;
   attackTarget: SmashTarget | null;
   aimYaw: number;
@@ -39,22 +46,31 @@ export interface CpuTurnPlan {
 }
 
 /**
- * Chooses a complete tactical move + optional Smash/Snipe action for CPU (`cpuPlayer`),
- * strictly obeying Fog of War (`computeVisionCells`), rooftop climbing, and Sniper LoS.
+ * Chooses one tactical AP action for CPU (`cpuPlayer`) among unmoved units:
+ * - Respects Fog of War (`computeVisionCells`)
+ * - Evaluates stepping hazards (fragile units avoid visible enemy Overwatch/SpringTraps; TANK can soak them!)
+ * - Values Flank attacks (+30%), CORE CRASH!! trajectories, Sniper rooftop Overwatch positioning, and scouting.
  */
 export function chooseCpuAction(
   cpuPlayer: PlayerId,
   difficulty: number, // 1..5
   units: UnitState[],
   facilities: FacilityState[],
-  physics: PhysicsWorld
+  physics: PhysicsWorld,
+  allowAttack = true
 ): CpuTurnPlan | null {
-  const cpuUnits = units.filter((u) => u.alive && u.owner === cpuPlayer);
+  const cpuUnits = units.filter(
+    (u) => u.alive && u.owner === cpuPlayer && !u.movedThisTurn
+  );
   if (cpuUnits.length === 0) return null;
 
+  const enemyPlayer: PlayerId = cpuPlayer === 1 ? 2 : 1;
   const baseVision = computeVisionCells(cpuPlayer, units);
+  const visibleEnemyOw = computeTeamOverwatchMap(enemyPlayer, units, facilities, {
+    viewer: cpuPlayer,
+    visionCells: baseVision,
+  });
 
-  // Simulate what would be visible if `u` moved to `(c, r, elev)`
   const getSimulatedVision = (
     mover: UnitState,
     col: number,
@@ -70,102 +86,89 @@ export function chooseCpuAction(
   let bestPlan: CpuTurnPlan | null = null;
   let bestScore = -Infinity;
 
-  const enemyPlayer: PlayerId = cpuPlayer === 1 ? 2 : 1;
   const knownEnemyHq = facilities.find(
     (f) => f.type === 'hq' && f.owner === enemyPlayer && f.revealedBy[cpuPlayer]
   );
-
-  // Unrevealed enemy buildings are scouting magnets!
   const unknownEnemyFacs = facilities.filter(
     (f) => f.owner === enemyPlayer && !f.revealedBy[cpuPlayer]
+  );
+
+  // Locate nearest visible enemy to orient Sniper/Power Overwatch toward them!
+  const visibleEnemies = units.filter(
+    (u) => u.alive && u.owner === enemyPlayer && baseVision.has(`${u.col},${u.row}`)
   );
 
   for (const u of cpuUnits) {
     const reach = computeReachableCells(u, units, facilities, baseVision);
     for (const rc of reach) {
-      const simVision = getSimulatedVision(u, rc.col, rc.row, rc.elevation);
+      const stepPath = reconstructMovePath(rc.col, rc.row, reach);
 
-      // Simulate facilities that would become revealed upon moving to `rc`
+      // Evaluate known hazard penalty along path (fragile units avoid Overwatch/SpringTraps, Tank shrugs them off!)
+      let pathDangerPenalty = 0;
+      for (const st of stepPath) {
+        const fac = getFacilityAtCell(st.col, st.row, facilities);
+        if (
+          fac &&
+          fac.type === 'springtrap' &&
+          fac.owner !== cpuPlayer &&
+          fac.revealedBy[cpuPlayer]
+        ) {
+          pathDangerPenalty += u.isAnchor ? -15 : 130;
+        }
+        if (visibleEnemyOw.has(`${st.col},${st.row}`)) {
+          pathDangerPenalty += u.isAnchor ? -10 : 115;
+        }
+      }
+
+      const simVision = getSimulatedVision(u, rc.col, rc.row, rc.elevation);
       const simFacs = facilities.map((f) => {
         if (f.owner === cpuPlayer || f.revealedBy[cpuPlayer]) return f;
         const seen = getFacilityCells(f).some((fc) =>
           simVision.has(`${fc.col},${fc.row}`)
         );
         if (!seen) return f;
-        return {
-          ...f,
-          revealedBy: { ...f.revealedBy, [cpuPlayer]: true },
-        };
+        return { ...f, revealedBy: { ...f.revealedBy, [cpuPlayer]: true } };
       });
 
       const newlyScoutedCount = simFacs.filter(
         (sf, idx) => sf.revealedBy[cpuPlayer] && !facilities[idx].revealedBy[cpuPlayer]
       ).length;
 
-      const targets = getAttackableTargets(
-        u,
-        rc.col,
-        rc.row,
-        rc.elevation,
-        units,
-        simFacs,
-        simVision
-      );
-
       const moveWorld = cellToWorld(rc.col, rc.row);
-      const defaultForwardYaw = cpuPlayer === 2 ? 0 : Math.PI;
 
-      // Option 1: Direct HQ Smash/Snipe
-      if (targets.enemyHq) {
-        const hq = targets.enemyHq;
-        const yawToHq = Math.atan2(hq.x - moveWorld.x, hq.z - moveWorld.z);
-        let score = 260 + newlyScoutedCount * 18;
-        if (hq.durability <= 600) score += 500; // Lethal on HQ!
-        if (u.isRanged && rc.elevation > 1.0) score += 28;
-        score += (Math.random() - 0.5) * (6 - difficulty) * 8;
-
-        if (score > bestScore) {
-          bestScore = score;
-          bestPlan = {
-            unitId: u.id,
-            destCol: rc.col,
-            destRow: rc.row,
-            destElev: rc.elevation,
-            facingYaw: yawToHq,
-            attackTarget: { kind: 'hq', facilityId: hq.id },
-            aimYaw: yawToHq,
-            timing: pickCpuTiming(difficulty),
-          };
+      // Compute smart defensive Overwatch facing yaw toward nearest visible enemy or main lane
+      let smartWatchYaw = cpuPlayer === 2 ? 0 : Math.PI;
+      if (visibleEnemies.length > 0) {
+        let nearest = visibleEnemies[0];
+        let bestD = Infinity;
+        for (const ve of visibleEnemies) {
+          const d = Math.hypot(ve.col - rc.col, ve.row - rc.row);
+          if (d < bestD) {
+            bestD = d;
+            nearest = ve;
+          }
         }
+        smartWatchYaw = Math.atan2(nearest.x - moveWorld.x, nearest.z - moveWorld.z);
       }
 
-      // Option 2: Attack an enemy unit & evaluate trajectory
-      for (const enemy of targets.units) {
-        const baseYaw = Math.atan2(enemy.x - moveWorld.x, enemy.z - moveWorld.z);
-        const fanHalf = UNIT_SPECS[u.type].smashFanHalfAngle;
-        const sampleSteps = difficulty >= 3 ? 5 : 3;
+      if (allowAttack) {
+        const targets = getAttackableTargets(
+          u,
+          rc.col,
+          rc.row,
+          rc.elevation,
+          units,
+          simFacs,
+          simVision
+        );
 
-        for (let si = 0; si < sampleSteps; si++) {
-          const ratio = (si / (sampleSteps - 1)) * 2 - 1;
-          const candYaw = baseYaw + ratio * fanHalf * 0.88;
-          const traj = physics.predictSmashTrajectory(
-            u,
-            rc.col,
-            rc.row,
-            rc.elevation,
-            enemy,
-            candYaw,
-            units,
-            simFacs
-          );
-
-          let score = 140 + newlyScoutedCount * 16;
-          if (traj.hitsEnemyHq) score += 240;
-          if (enemy.hp <= UNIT_SPECS[u.type].smashDamage * 1.3) score += 160;
-          if (u.isRanged && rc.elevation > 1.0) score += 32; // Sniper loves rooftops!
-          if (!enemy.isAnchor) score += 22;
-          if (traj.reflectPoints.length > 2) score += 25;
-          score += (Math.random() - 0.5) * (6 - difficulty) * 10;
+        // Option 1: Direct HQ Smash/Snipe (lower priority than CORE CRASH unless HQ is lethal!)
+        if (targets.enemyHq) {
+          const hq = targets.enemyHq;
+          const yawToHq = Math.atan2(hq.x - moveWorld.x, hq.z - moveWorld.z);
+          let score = 165 + newlyScoutedCount * 15 - pathDangerPenalty;
+          if (hq.durability <= 320) score += 600;
+          score += (Math.random() - 0.5) * (6 - difficulty) * 8;
 
           if (score > bestScore) {
             bestScore = score;
@@ -174,25 +177,77 @@ export function chooseCpuAction(
               destCol: rc.col,
               destRow: rc.row,
               destElev: rc.elevation,
-              facingYaw: baseYaw,
-              attackTarget: { kind: 'unit', unitId: enemy.id },
-              aimYaw: candYaw,
+              stepPath,
+              facingYaw: yawToHq,
+              attackTarget: { kind: 'hq', facilityId: hq.id },
+              aimYaw: yawToHq,
               timing: pickCpuTiming(difficulty),
             };
           }
         }
+
+        // Option 2: Attack visible enemy unit (prizes Flank +30%, Core Crash, & Trap combos!)
+        for (const enemy of targets.units) {
+          const baseYaw = Math.atan2(enemy.x - moveWorld.x, enemy.z - moveWorld.z);
+          const fanHalf = UNIT_SPECS[u.type].smashFanHalfAngle;
+          const sampleSteps = difficulty >= 3 ? 5 : 3;
+          const flanked = isFlankAttack(moveWorld.x, moveWorld.z, enemy);
+
+          for (let si = 0; si < sampleSteps; si++) {
+            const ratio = (si / (sampleSteps - 1)) * 2 - 1;
+            const candYaw = baseYaw + ratio * fanHalf * 0.88;
+            const traj = physics.predictSmashTrajectory(
+              u,
+              rc.col,
+              rc.row,
+              rc.elevation,
+              enemy,
+              candYaw,
+              units,
+              simFacs
+            );
+
+            let score = 175 + newlyScoutedCount * 16 - pathDangerPenalty;
+            if (flanked) score += 48; // Loves flanking!
+            if (traj.hitsEnemyHq) score += 310; // Huge reward for CORE CRASH!!
+            if (enemy.hp <= UNIT_SPECS[u.type].smashDamage * (flanked ? 1.5 : 1.25)) {
+              score += 190;
+            }
+            if (u.isRanged && rc.elevation > 1.0) score += 35;
+            if (!enemy.isAnchor) score += 20;
+            if (traj.reflectPoints.length > 2) score += 30;
+            score += (Math.random() - 0.5) * (6 - difficulty) * 9;
+
+            if (score > bestScore) {
+              bestScore = score;
+              bestPlan = {
+                unitId: u.id,
+                destCol: rc.col,
+                destRow: rc.row,
+                destElev: rc.elevation,
+                stepPath,
+                facingYaw: baseYaw,
+                attackTarget: { kind: 'unit', unitId: enemy.id },
+                aimYaw: candYaw,
+                timing: pickCpuTiming(difficulty),
+              };
+            }
+          }
+        }
       }
 
-      // Option 3: Pure tactical positioning / scouting / rooftop climbing
-      let moveScore = newlyScoutedCount * 38;
+      // Option 3: Strategic Positioning / Rooftop Overwatch / Flanking / Scouting
+      let moveScore = newlyScoutedCount * 36 - pathDangerPenalty;
+
       if (u.type === 'sniper' && rc.elevation > 1.0) {
-        moveScore += 42; // Sniper prioritizes climbing onto a tower/building!
+        moveScore += 62; // Sniper strongly prefers rooftop Overwatch towers!
       }
       if (u.type === 'tricker') {
-        moveScore += newlyScoutedCount * 16;
+        moveScore += newlyScoutedCount * 18;
+        // Tricker likes outer flanks (`col <= 2` or `col >= 7`)!
+        if (rc.col <= 2 || rc.col >= GRID.cols - 3) moveScore += 18;
       }
 
-      // Advance toward enemy HQ (if revealed) or nearest unrevealed 2x2 building
       const goalTarget =
         knownEnemyHq ??
         unknownEnemyFacs.find((f) => f.spanCols === 2) ??
@@ -202,23 +257,21 @@ export function chooseCpuAction(
           goalTarget.col + (goalTarget.spanCols - 1) * 0.5 - rc.col,
           goalTarget.row + (goalTarget.spanRows - 1) * 0.5 - rc.row
         );
-        moveScore += (12 - dist) * 5.5;
+        moveScore += (15 - dist) * 5.0;
       } else {
-        // Advance toward enemy half
-        const advanceProgress = cpuPlayer === 2 ? rc.row : 7 - rc.row;
-        moveScore += advanceProgress * 5.0;
+        const advanceProgress = cpuPlayer === 2 ? rc.row : GRID.rows - 1 - rc.row;
+        moveScore += advanceProgress * 4.5;
       }
 
-      // Tank likes protecting own HQ or frontline center
       if (u.type === 'tank') {
-        const centerBias = 4 - Math.abs(rc.col - 3.5);
+        const centerBias = 5 - Math.abs(rc.col - (GRID.cols - 1) * 0.5);
         moveScore += centerBias * 3.5;
       }
 
       if (rc.col === u.col && rc.row === u.row) {
-        moveScore -= 8;
+        moveScore -= 14;
       }
-      moveScore += (Math.random() - 0.5) * 8;
+      moveScore += (Math.random() - 0.5) * 9;
 
       if (moveScore > bestScore) {
         bestScore = moveScore;
@@ -227,9 +280,10 @@ export function chooseCpuAction(
           destCol: rc.col,
           destRow: rc.row,
           destElev: rc.elevation,
-          facingYaw: defaultForwardYaw,
+          stepPath,
+          facingYaw: smartWatchYaw,
           attackTarget: null,
-          aimYaw: defaultForwardYaw,
+          aimYaw: smartWatchYaw,
           timing: pickCpuTiming(difficulty),
         };
       }
@@ -306,8 +360,7 @@ export function generateRankedOpponent(playerTrophies: number): RankedOpponentPr
 }
 
 /**
- * Encodes a player's 3-unit Squad + 4x8 Half-Map into a compact URL-safe Defense Code (`SB3-...`)
- * so players can share & challenge each other's defense layouts in the Online tab!
+ * Encodes a player's 3-unit Squad + 10x6 Half-Map into a compact URL-safe Defense Code (`SB4-...`).
  */
 export function encodeDefenseCode(squad: UnitType[], preset: HalfMapPreset): string {
   const uChars = squad
@@ -315,12 +368,11 @@ export function encodeDefenseCode(squad: UnitType[], preset: HalfMapPreset): str
     .map((u) => Math.max(0, UNIT_TYPE_LIST.indexOf(u)).toString(36))
     .join('');
 
-  const hqPart = `${preset.hqLocalCol}${preset.hqLocalRow}`;
+  const hqPart = `${preset.hqLocalCol.toString(36)}${preset.hqLocalRow.toString(36)}`;
   const itemParts = preset.items.map((it) => {
-    const fIdx = Math.max(0, EDITABLE_FACILITY_LIST.indexOf(it.type));
-    const yawStep =
-      (((Math.round(it.localYaw / (Math.PI / 2)) % 4) + 4) % 4);
-    return `${fIdx}${it.localCol}${it.localRow}${yawStep}`;
+    const fIdx = Math.max(0, EDITABLE_FACILITY_LIST.indexOf(it.type)).toString(36);
+    const yawStep = (((Math.round(it.localYaw / (Math.PI / 2)) % 4) + 4) % 4).toString(36);
+    return `${fIdx}${it.localCol.toString(36)}${it.localRow.toString(36)}${yawStep}`;
   });
 
   const payload = `${uChars}.${hqPart}.${itemParts.join('-')}`;
@@ -328,7 +380,7 @@ export function encodeDefenseCode(squad: UnitType[], preset: HalfMapPreset): str
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/g, '');
-  return `SB3-${b64}`;
+  return `SB4-${b64}`;
 }
 
 export function decodeDefenseCode(
@@ -336,7 +388,8 @@ export function decodeDefenseCode(
 ): { squad: UnitType[]; map: HalfMapPreset } | null {
   try {
     const trimmed = rawCode.trim();
-    const stripped = trimmed.startsWith('SB3-') ? trimmed.slice(4) : trimmed;
+    if (!trimmed.startsWith('SB4-')) return null;
+    const stripped = trimmed.slice(4);
     if (!stripped) return null;
 
     let b64 = stripped.replace(/-/g, '+').replace(/_/g, '/');
@@ -358,18 +411,18 @@ export function decodeDefenseCode(
       squad.push(UNIT_TYPE_LIST[uIdx]);
     }
 
-    const hqLocalCol = parseInt(hqStr[0], 10);
-    const hqLocalRow = parseInt(hqStr[1], 10);
+    const hqLocalCol = parseInt(hqStr[0], 36);
+    const hqLocalRow = parseInt(hqStr[1], 36);
     if (Number.isNaN(hqLocalCol) || Number.isNaN(hqLocalRow)) return null;
 
     const items: HalfMapPlacement[] = [];
     if (itemsStr.length > 0) {
       for (const token of itemsStr.split('-')) {
         if (token.length !== 4) return null;
-        const fIdx = parseInt(token[0], 10);
-        const lc = parseInt(token[1], 10);
-        const lr = parseInt(token[2], 10);
-        const yStep = parseInt(token[3], 10);
+        const fIdx = parseInt(token[0], 36);
+        const lc = parseInt(token[1], 36);
+        const lr = parseInt(token[2], 36);
+        const yStep = parseInt(token[3], 36);
         if (
           Number.isNaN(fIdx) ||
           fIdx < 0 ||

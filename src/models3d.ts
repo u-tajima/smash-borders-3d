@@ -243,9 +243,9 @@ export function buildCityEnvironment(scene: THREE.Scene): void {
   ground.position.y = -0.68;
   scene.add(ground);
 
-  // Concrete Urban Plaza Ring right around the 8x8 Arena
+  // Concrete Urban Plaza Ring right around the 10x12 Arena
   const plaza = new THREE.Mesh(
-    new THREE.PlaneGeometry(GRID.boardSize + 18, GRID.boardSize + 18),
+    new THREE.PlaneGeometry(GRID.boardWidth + 18, GRID.boardDepth + 18),
     new THREE.MeshStandardMaterial({
       color: 0x334155,
       roughness: 0.85,
@@ -257,7 +257,7 @@ export function buildCityEnvironment(scene: THREE.Scene): void {
 
   // Scenic Blue River Canal running past the northern horizon (Mikado City vibe)
   const river = new THREE.Mesh(
-    new THREE.PlaneGeometry(220, 14),
+    new THREE.PlaneGeometry(240, 14),
     new THREE.MeshStandardMaterial({
       color: 0x0ea5e9,
       emissive: 0x0369a1,
@@ -267,7 +267,7 @@ export function buildCityEnvironment(scene: THREE.Scene): void {
     })
   );
   river.rotation.x = -Math.PI / 2;
-  river.position.set(0, -0.58, -32);
+  river.position.set(0, -0.58, -36);
   scene.add(river);
 
   // Stylized Distant 3D City Skyline Buildings (outside arena perimeter)
@@ -283,7 +283,7 @@ export function buildCityEnvironment(scene: THREE.Scene): void {
     roughness: 0.76,
   });
 
-  const ringRadiusMin = GRID.halfBoard + 26;
+  const ringRadiusMin = Math.max(GRID.halfWidth, GRID.halfDepth) + 26;
   for (let i = 0; i < 40; i++) {
     const ang = (i / 40) * Math.PI * 2 + (i % 2) * 0.06;
     const dist = ringRadiusMin + ((i * 19) % 26);
@@ -291,7 +291,7 @@ export function buildCityEnvironment(scene: THREE.Scene): void {
     const bz = Math.sin(ang) * dist;
 
     // Keep river strip clear
-    if (bz > -40 && bz < -24) continue;
+    if (bz > -44 && bz < -28) continue;
 
     const bw = 4.2 + ((i * 13) % 5);
     const bd = 4.2 + ((i * 17) % 5);
@@ -805,6 +805,49 @@ export function buildDetailedFacilityModel(
     root.add(roofArrow);
 
     return { root, bumperFrontMat: frontMat };
+  }
+
+  if (type === 'springtrap') {
+    const baseH = H * 0.52;
+    const baseMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(W, baseH, D),
+      new THREE.MeshStandardMaterial({
+        color: 0x27272a,
+        roughness: 0.55,
+        metalness: 0.45,
+        transparent: isGhost,
+        opacity: isGhost ? 0.55 : 1,
+      })
+    );
+    baseMesh.position.y = baseH * 0.5;
+    root.add(baseMesh);
+
+    const topPlate = new THREE.Group();
+    const springPlate = new THREE.Mesh(
+      new THREE.BoxGeometry(W * 0.88, H * 0.44, D * 0.88),
+      new THREE.MeshStandardMaterial({
+        color: 0xe11d48,
+        emissive: 0xf43f5e,
+        emissiveIntensity: 0.55,
+        roughness: 0.25,
+        transparent: isGhost,
+        opacity: isGhost ? 0.65 : 1,
+      })
+    );
+    springPlate.position.y = baseH + H * 0.22;
+    topPlate.add(springPlate);
+
+    const arrowGeo = new THREE.ConeGeometry(0.45, 0.72, 3);
+    arrowGeo.rotateX(Math.PI / 2);
+    const arrowMesh = new THREE.Mesh(
+      arrowGeo,
+      new THREE.MeshBasicMaterial({ color: 0xfef08a })
+    );
+    arrowMesh.position.set(0, H + 0.08, 0.22);
+    topPlate.add(arrowMesh);
+
+    root.add(topPlate);
+    return { root, topPlate };
   }
 
   if (type === 'accel') {

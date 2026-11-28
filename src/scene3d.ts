@@ -163,7 +163,7 @@ export class Scene3D {
 
     this.setupLights();
     buildCityEnvironment(this.scene);
-    this.buildArena8x8();
+    this.buildArenaGrid();
     this.buildSmashAimVisuals();
 
     this.updateResponsiveDistance(w, h);
@@ -298,13 +298,15 @@ export class Scene3D {
     this.aimGroup.visible = false;
   }
 
-  private buildArena8x8(): void {
-    const S = GRID.boardSize;
-    const half = GRID.halfBoard;
+  private buildArenaGrid(): void {
+    const W = GRID.boardWidth;
+    const D = GRID.boardDepth;
+    const halfW = GRID.halfWidth;
+    const halfD = GRID.halfDepth;
     const cs = GRID.cellSize;
 
     const slab = new THREE.Mesh(
-      new THREE.BoxGeometry(S + 0.4, 0.6, S + 0.4),
+      new THREE.BoxGeometry(W + 0.4, 0.6, D + 0.4),
       new THREE.MeshStandardMaterial({
         color: 0x0b1222,
         roughness: 0.82,
@@ -357,12 +359,17 @@ export class Scene3D {
 
     const gridPts: THREE.Vector3[] = [];
     for (let i = 0; i <= GRID.cols; i++) {
-      const coord = -half + i * cs;
+      const x = -halfW + i * cs;
       gridPts.push(
-        new THREE.Vector3(coord, 0.012, -half),
-        new THREE.Vector3(coord, 0.012, half),
-        new THREE.Vector3(-half, 0.012, coord),
-        new THREE.Vector3(half, 0.012, coord)
+        new THREE.Vector3(x, 0.012, -halfD),
+        new THREE.Vector3(x, 0.012, halfD)
+      );
+    }
+    for (let j = 0; j <= GRID.rows; j++) {
+      const z = -halfD + j * cs;
+      gridPts.push(
+        new THREE.Vector3(-halfW, 0.012, z),
+        new THREE.Vector3(halfW, 0.012, z)
       );
     }
     const gridLines = new THREE.LineSegments(
@@ -376,11 +383,11 @@ export class Scene3D {
     this.scene.add(gridLines);
 
     this.centerBorderLine = new THREE.Mesh(
-      new THREE.PlaneGeometry(S, 0.1),
+      new THREE.PlaneGeometry(W, 0.12),
       new THREE.MeshBasicMaterial({
         color: 0x94a3b8,
         transparent: true,
-        opacity: 0.55,
+        opacity: 0.6,
       })
     );
     this.centerBorderLine.rotation.x = -Math.PI / 2;
@@ -402,7 +409,7 @@ export class Scene3D {
     this.scene.add(this.destFrameMesh);
 
     const p1Bar = new THREE.Mesh(
-      new THREE.PlaneGeometry(S, 0.22),
+      new THREE.PlaneGeometry(W, 0.22),
       new THREE.MeshBasicMaterial({
         color: TEAM_COLORS[1].num,
         transparent: true,
@@ -410,11 +417,11 @@ export class Scene3D {
       })
     );
     p1Bar.rotation.x = -Math.PI / 2;
-    p1Bar.position.set(0, 0.014, half - 0.12);
+    p1Bar.position.set(0, 0.014, halfD - 0.12);
     this.scene.add(p1Bar);
 
     const p2Bar = new THREE.Mesh(
-      new THREE.PlaneGeometry(S, 0.22),
+      new THREE.PlaneGeometry(W, 0.22),
       new THREE.MeshBasicMaterial({
         color: TEAM_COLORS[2].num,
         transparent: true,
@@ -422,31 +429,31 @@ export class Scene3D {
       })
     );
     p2Bar.rotation.x = -Math.PI / 2;
-    p2Bar.position.set(0, 0.014, -half + 0.12);
+    p2Bar.position.set(0, 0.014, -halfD + 0.12);
     this.scene.add(p2Bar);
 
     const wallDefs = [
       {
-        w: S,
-        pos: new THREE.Vector3(0, GRID.wallHeight * 0.5, half),
+        w: W,
+        pos: new THREE.Vector3(0, GRID.wallHeight * 0.5, halfD),
         rotY: Math.PI,
         normal: new THREE.Vector3(0, 0, -1),
       },
       {
-        w: S,
-        pos: new THREE.Vector3(0, GRID.wallHeight * 0.5, -half),
+        w: W,
+        pos: new THREE.Vector3(0, GRID.wallHeight * 0.5, -halfD),
         rotY: 0,
         normal: new THREE.Vector3(0, 0, 1),
       },
       {
-        w: S,
-        pos: new THREE.Vector3(half, GRID.wallHeight * 0.5, 0),
+        w: D,
+        pos: new THREE.Vector3(halfW, GRID.wallHeight * 0.5, 0),
         rotY: -Math.PI / 2,
         normal: new THREE.Vector3(-1, 0, 0),
       },
       {
-        w: S,
-        pos: new THREE.Vector3(-half, GRID.wallHeight * 0.5, 0),
+        w: D,
+        pos: new THREE.Vector3(-halfW, GRID.wallHeight * 0.5, 0),
         rotY: Math.PI / 2,
         normal: new THREE.Vector3(1, 0, 0),
       },
@@ -480,11 +487,11 @@ export class Scene3D {
 
     for (const railY of [3.0, GRID.wallHeight]) {
       const railPts = [
-        new THREE.Vector3(-half, railY, -half),
-        new THREE.Vector3(half, railY, -half),
-        new THREE.Vector3(half, railY, half),
-        new THREE.Vector3(-half, railY, half),
-        new THREE.Vector3(-half, railY, -half),
+        new THREE.Vector3(-halfW, railY, -halfD),
+        new THREE.Vector3(halfW, railY, -halfD),
+        new THREE.Vector3(halfW, railY, halfD),
+        new THREE.Vector3(-halfW, railY, halfD),
+        new THREE.Vector3(-halfW, railY, -halfD),
       ];
       const rail = new THREE.Line(
         new THREE.BufferGeometry().setFromPoints(railPts),
@@ -513,9 +520,9 @@ export class Scene3D {
   ): void {
     const aspect = w / Math.max(h, 1);
     if (aspect < 0.85) {
-      this.targetDistance = Math.min(64, 24.2 / Math.max(aspect, 0.38));
+      this.targetDistance = Math.min(72, 29.0 / Math.max(aspect, 0.38));
     } else {
-      this.targetDistance = 25.5;
+      this.targetDistance = 31.0;
     }
     this.camera.clearViewOffset();
     this.camera.updateProjectionMatrix();
@@ -649,12 +656,12 @@ export class Scene3D {
 
     if (hl.mapEditHalf) {
       for (let c = 0; c < GRID.cols; c++) {
-        for (let r = 4; r < 8; r++) {
+        for (let r = GRID.halfRows; r < GRID.rows; r++) {
           const m = this.cellOverlays[c][r];
           m.visible = true;
           const mat = m.material as THREE.MeshBasicMaterial;
-          mat.color.setHex(r === 4 ? 0x38bdf8 : 0x22d3ee);
-          mat.opacity = r === 4 ? 0.14 : 0.22;
+          mat.color.setHex(r === GRID.halfRows ? 0x38bdf8 : 0x22d3ee);
+          mat.opacity = r === GRID.halfRows ? 0.14 : 0.22;
         }
       }
       return;
@@ -701,8 +708,8 @@ export class Scene3D {
     const g = this.screenToGround(clientX, clientY);
     if (!g) return null;
     if (
-      Math.abs(g.x) > GRID.halfBoard + 0.2 ||
-      Math.abs(g.z) > GRID.halfBoard + 0.2
+      Math.abs(g.x) > GRID.halfWidth + 0.2 ||
+      Math.abs(g.z) > GRID.halfDepth + 0.2
     ) {
       return null;
     }
@@ -959,14 +966,13 @@ export class Scene3D {
     const fwdX = Math.sin(yaw);
     const fwdZ = Math.cos(yaw);
     let maxT = FOLLOW_ZONES.sniper.length;
-    const bound = GRID.halfBoard;
 
     if (Math.abs(fwdX) > 1e-4) {
-      const tx = fwdX > 0 ? (bound - x) / fwdX : (-bound - x) / fwdX;
+      const tx = fwdX > 0 ? (GRID.halfWidth - x) / fwdX : (-GRID.halfWidth - x) / fwdX;
       if (tx > 0) maxT = Math.min(maxT, tx);
     }
     if (Math.abs(fwdZ) > 1e-4) {
-      const tz = fwdZ > 0 ? (bound - z) / fwdZ : (-bound - z) / fwdZ;
+      const tz = fwdZ > 0 ? (GRID.halfDepth - z) / fwdZ : (-GRID.halfDepth - z) / fwdZ;
       if (tz > 0) maxT = Math.min(maxT, tz);
     }
     return Math.max(0.8, maxT);
@@ -1335,7 +1341,8 @@ export class Scene3D {
       elev: number;
       yaw: number;
     } | null,
-    phase: GamePhase
+    phase: GamePhase,
+    forceVisibleUnitIds: Set<string> = new Set()
   ): void {
     this.elapsed += dt;
 
@@ -1356,7 +1363,9 @@ export class Scene3D {
           phase === 'game_over' ||
           u.owner === viewerPlayer ||
           u.flying ||
+          u.lungeTimer > 0 ||
           u.id === targetedUnitId ||
+          forceVisibleUnitIds.has(u.id) ||
           visionCells.has(`${u.col},${u.row}`));
 
       if (!isVisibleToViewer) {
@@ -1509,10 +1518,10 @@ export class Scene3D {
           const mat = fvis.chevrons[i].material as THREE.MeshBasicMaterial;
           mat.opacity = 0.35 + wave * 0.65;
         }
-      } else if (f.type === 'jumppad' && fvis.topPlate) {
+      } else if ((f.type === 'jumppad' || f.type === 'springtrap') && fvis.topPlate) {
         const kick =
-          f.animTimer > 0 ? Math.sin((f.animTimer / 0.4) * Math.PI) * 0.38 : 0;
-        const bob = Math.sin(this.elapsed * 3.5) * 0.03;
+          f.animTimer > 0 ? Math.sin((f.animTimer / 0.45) * Math.PI) * 0.42 : 0;
+        const bob = f.type === 'jumppad' ? Math.sin(this.elapsed * 3.5) * 0.03 : 0;
         fvis.topPlate.position.y = kick + bob;
       } else if (f.type === 'bumper' && fvis.bumperFrontMat) {
         fvis.bumperFrontMat.emissiveIntensity = f.animTimer > 0 ? 1.5 : 0.65;
@@ -1630,7 +1639,7 @@ export class Scene3D {
       this.phi += (this.targetPhi - this.phi) * smooth;
       this.distance += (desiredDist - this.distance) * smooth;
 
-      const lookZ = this.cameraMode === 'map_edit' ? 4.2 : 0;
+      const lookZ = this.cameraMode === 'map_edit' ? GRID.halfDepth * 0.5 : 0;
       const sinPhi = Math.sin(this.phi);
       const cosPhi = Math.cos(this.phi);
       const desiredPos = new THREE.Vector3(

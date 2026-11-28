@@ -11,20 +11,29 @@ import {
   UnitType,
 } from './types';
 
+/**
+ * 10x12 Tactical Grid (10 cols wide x 12 rows deep = 10x6 per side):
+ * - 3 distinct lanes (Left Flank, Center Kill-Zone, Right Flank)
+ * - Deep enough for Scouting -> Trap Reading -> Baiting/Flanking -> Breach & Core Crash!
+ */
 export const GRID = {
-  cols: 8,
-  rows: 8,
-  cellSize: 2.4,
-  boardSize: 8 * 2.4,
-  halfBoard: (8 * 2.4) / 2,
+  cols: 10,
+  rows: 12,
+  halfRows: 6,
+  cellSize: 2.2,
+  boardWidth: 10 * 2.2, // 22.0
+  boardDepth: 12 * 2.2, // 26.4
+  halfWidth: (10 * 2.2) / 2, // 11.0
+  halfDepth: (12 * 2.2) / 2, // 13.2
   wallHeight: 6.4,
-  p1HalfRows: [4, 5, 6, 7] as readonly number[],
-  p2HalfRows: [0, 1, 2, 3] as readonly number[],
-  p1SpawnRows: [5, 6, 7] as readonly number[],
+  p1HalfRows: [6, 7, 8, 9, 10, 11] as readonly number[],
+  p2HalfRows: [0, 1, 2, 3, 4, 5] as readonly number[],
+  p1SpawnRows: [9, 10, 11] as readonly number[],
   p2SpawnRows: [0, 1, 2] as readonly number[],
 };
 
-export const MAP_BUDGET_MAX = 8;
+export const MAP_BUDGET_MAX = 14;
+export const TURN_MAX_AP = 2;
 
 export function cellToWorld(col: number, row: number): { x: number; z: number } {
   return {
@@ -49,12 +58,10 @@ export function spanToWorldCenter(
 
 export function worldToCell(x: number, z: number): GridCoord {
   const col = Math.round(x / GRID.cellSize + (GRID.cols - 1) * 0.5);
-  const row = Math.round(z / GRID.rows - 0.5 + GRID.rows * 0.5); // simplified exact below
-  void row;
-  const exactRow = Math.round(z / GRID.cellSize + (GRID.rows - 1) * 0.5);
+  const row = Math.round(z / GRID.cellSize + (GRID.rows - 1) * 0.5);
   return {
     col: Math.max(0, Math.min(GRID.cols - 1, col)),
-    row: Math.max(0, Math.min(GRID.rows - 1, exactRow)),
+    row: Math.max(0, Math.min(GRID.rows - 1, row)),
   };
 }
 
@@ -66,7 +73,7 @@ export const PHYSICS = {
   gravity: -28.0,
   groundFrictionExp: 2.35,
   groundFrictionLinear: 4.8,
-  airDragPerSec: 0.15,
+  airDragPerSec: 0.14,
   stopSpeedThreshold: 0.25,
   minBounceDownSpeed: 2.3,
   comboBounceDownSpeed: 4.5,
@@ -93,20 +100,21 @@ export const UNIT_SPECS: Record<UnitType, UnitSpec> = {
   tank: {
     type: 'tank',
     name: 'TANK',
-    roleLabel: '移動3・不動アンカー',
-    detailDesc: '自身がほぼ吹き飛ばず、後方に立つと吹き飛んできた味方を受け止めて止める重装盾役。',
+    roleLabel: '移動3・罠突破＆不動盾',
+    detailDesc:
+      '罠や敵迎撃を踏んでも重装甲で耐えきり迎撃を消費させる突破役。味方の背後に立てば吹き飛んだ味方を受け止める。',
     moveRange: 3,
     attackRange: 1,
     isRanged: false,
-    radius: 0.86,
-    height: 1.76,
-    mass: 2.6,
-    knockbackResist: 0.34,
+    radius: 0.8,
+    height: 1.72,
+    mass: 2.8,
+    knockbackResist: 0.28,
     isAnchor: true,
-    maxHp: 1750,
-    smashDamage: 175,
-    smashHorizontalSpeed: 16.5,
-    smashUpwardVy: 6.8,
+    maxHp: 1900,
+    smashDamage: 170,
+    smashHorizontalSpeed: 16.0,
+    smashUpwardVy: 6.5,
     smashFanHalfAngle: (46 * Math.PI) / 180,
     followDamage: 165,
     restitution: 0.42,
@@ -114,88 +122,91 @@ export const UNIT_SPECS: Record<UnitType, UnitSpec> = {
   power: {
     type: 'power',
     name: 'POWER',
-    roleLabel: '移動3・強吹飛アタッカー',
-    detailDesc: '高い攻撃力と強烈な水平吹き飛ばしを持ち、敵を本丸や壁へ叩き込む主力近接職。',
-    moveRange: 3,
+    roleLabel: '移動4・正面迎撃＆強吹飛',
+    detailDesc:
+      '正面3マスに侵入した敵を自動で弾き返すカウンター持ち。敵の側面・背面へ回り込んでスマッシュすると裏取りボーナス(+30%)。',
+    moveRange: 4,
     attackRange: 1,
     isRanged: false,
-    radius: 0.78,
-    height: 1.68,
+    radius: 0.72,
+    height: 1.64,
     mass: 1.45,
-    knockbackResist: 0.92,
+    knockbackResist: 0.88,
     isAnchor: false,
-    maxHp: 1350,
+    maxHp: 1400,
     smashDamage: 225,
-    smashHorizontalSpeed: 22.0,
+    smashHorizontalSpeed: 23.0,
     smashUpwardVy: 8.2,
     smashFanHalfAngle: (52 * Math.PI) / 180,
-    followDamage: 185,
+    followDamage: 190,
     restitution: 0.58,
   },
   sniper: {
     type: 'sniper',
     name: 'SNIPER',
-    roleLabel: '移動3・遠距離狙撃(射程4)',
-    detailDesc: '離れた敵や本丸を遠距離スマッシュ狙撃できる。建物の上に登ると射程+1＆障害物越しに狙撃可能。',
+    roleLabel: '移動3・直線迎撃＆狙撃4',
+    detailDesc:
+      '向いている直線4マス(屋上5マス)を自動迎撃監視し、射線に入った敵を罠や壁へ吹き飛ばす。建物裏からの回り込みに弱い。',
     moveRange: 3,
-    attackRange: 4, // Ranged attack! (+1 = 5 when standing on a building roof!)
+    attackRange: 4,
     isRanged: true,
-    radius: 0.64,
-    height: 1.46,
+    radius: 0.6,
+    height: 1.44,
     mass: 1.0,
     knockbackResist: 1.0,
     isAnchor: false,
-    maxHp: 900,
-    smashDamage: 180,
-    smashHorizontalSpeed: 18.5,
-    smashUpwardVy: 7.2,
-    smashFanHalfAngle: (32 * Math.PI) / 180,
-    followDamage: 210,
+    maxHp: 950,
+    smashDamage: 185,
+    smashHorizontalSpeed: 19.5,
+    smashUpwardVy: 7.4,
+    smashFanHalfAngle: (34 * Math.PI) / 180,
+    followDamage: 220,
     restitution: 0.58,
   },
   tricker: {
     type: 'tricker',
     name: 'TRICKER',
-    roleLabel: '移動5・索敵＆高打上',
-    detailDesc: '広い移動距離で敵陣の霧を晴らす斥候役。建物にも素早く登れ、対空リング連携で敵を叩き落とす。',
+    roleLabel: '移動5・斥候＆対空迎撃',
+    detailDesc:
+      '広い移動と視界で未確認の罠や迎撃ラインを暴く斥候兼裏取り役。バネ罠やジャンプ台で浮いた敵へ自動で対空追撃を決める。',
     moveRange: 5,
     attackRange: 1,
     isRanged: false,
-    radius: 0.52,
+    radius: 0.5,
     height: 1.14,
     mass: 0.82,
-    knockbackResist: 1.08,
+    knockbackResist: 1.06,
     isAnchor: false,
-    maxHp: 850,
-    smashDamage: 150,
-    smashHorizontalSpeed: 15.0,
-    smashUpwardVy: 17.8,
+    maxHp: 900,
+    smashDamage: 155,
+    smashHorizontalSpeed: 15.5,
+    smashUpwardVy: 18.2,
     smashFanHalfAngle: (62 * Math.PI) / 180,
-    followDamage: 250,
+    followDamage: 260,
     restitution: 0.65,
   },
 };
 
 export const FOLLOW_ZONES = {
-  allyCellLinkRadius: GRID.cellSize * 0.6,
+  allyCellLinkRadius: GRID.cellSize * 0.62,
   power: {
-    radius: GRID.cellSize * 0.85,
+    radius: GRID.cellSize * 0.88,
     maxHeight: 1.9,
   },
   sniper: {
     halfWidth: GRID.cellSize * 0.36,
-    length: GRID.boardSize,
+    length: GRID.cellSize * 5.2,
     minY: 0.0,
     maxY: 3.8,
   },
   tricker: {
-    radius: GRID.cellSize * 0.95,
+    radius: GRID.cellSize * 1.15,
     ringCenterY: 3.1,
-    minEnemyBottomY: 0.9,
-    maxEnemyBottomY: 5.4,
+    minEnemyBottomY: 0.85,
+    maxEnemyBottomY: 5.6,
   },
   tank: {
-    radius: GRID.cellSize * 0.82,
+    radius: GRID.cellSize * 0.85,
     maxHeight: 2.0,
   },
 };
@@ -204,43 +215,43 @@ export const FACILITY_SPECS: Record<FacilityType, FacilitySpec> = {
   hq: {
     type: 'hq',
     name: '本丸コア',
-    shortDesc: '2×2拠点 / 破壊で勝利・敵激突で特大ダメ',
+    shortDesc: '2×2拠点 / 直接攻撃に硬く、敵の激突(CORE CRASH)で装甲粉砕',
     spanCols: 2,
     spanRows: 2,
     height: 3.5,
     blocksMovement: true,
     climbable: false,
     cost: 0,
-    maxDurability: 2600,
+    maxDurability: 2400,
   },
   block: {
     type: 'block',
     name: '大型ビル',
-    shortDesc: '2×2登頂可(移動+1) / 2×2擬装＆高台狙撃用',
+    shortDesc: '2×2登頂可(移動+1) / 遮蔽＆本丸擬装＆高台拠点',
     spanCols: 2,
     spanRows: 2,
     height: 2.4,
     blocksMovement: true,
-    climbable: true, // Units can climb onto roof!
+    climbable: true,
     cost: 2,
     maxDurability: 999999,
   },
   tower: {
     type: 'tower',
     name: '高台ビル',
-    shortDesc: '1×1登頂可(移動+1) / 屋上から遠距離狙撃',
+    shortDesc: '1×1登頂可(移動+1) / 屋上から射程+1で迎撃監視',
     spanCols: 1,
     spanRows: 1,
     height: 2.2,
     blocksMovement: true,
-    climbable: true, // 1x1 climbable sniper perch!
+    climbable: true,
     cost: 1,
     maxDurability: 999999,
   },
   bumper: {
     type: 'bumper',
     name: '片面バンパー',
-    shortDesc: '高層1×1(登頂不可) / 表面:超反射・裏面:吸収',
+    shortDesc: '高層1×1 / 表面:超反射・裏面:吸収(キルゾーン壁)',
     spanCols: 1,
     spanRows: 1,
     height: 4.8,
@@ -249,22 +260,35 @@ export const FACILITY_SPECS: Record<FacilityType, FacilitySpec> = {
     cost: 2,
     maxDurability: 999999,
   },
+  springtrap: {
+    type: 'springtrap',
+    name: 'バネ罠',
+    shortDesc: '1×1隠密罠 / 敵が踏むと即作動し矢印方向へ弾き飛ばす(耐久2)',
+    spanCols: 1,
+    spanRows: 1,
+    height: 0.34,
+    blocksMovement: false,
+    climbable: false,
+    isFloorTrap: true,
+    cost: 2,
+    maxDurability: 2,
+  },
   spike: {
     type: 'spike',
     name: 'トゲブロック',
-    shortDesc: '1×1罠 / 反射ダメ・2回衝突で爆発',
+    shortDesc: '1×1罠壁 / 反射大ダメ・2回衝突で周囲へ大爆発',
     spanCols: 1,
     spanRows: 1,
     height: 2.35,
     blocksMovement: true,
     climbable: false,
-    cost: 1,
+    cost: 2,
     maxDurability: 2,
   },
   jumppad: {
     type: 'jumppad',
     name: 'ジャンプ台',
-    shortDesc: '1×1床 / 吹飛通過で上空へ放物線打上',
+    shortDesc: '1×1床 / 吹飛通過で上空へ打上(TRICKER対空と連携)',
     spanCols: 1,
     spanRows: 1,
     height: 0.56,
@@ -276,7 +300,7 @@ export const FACILITY_SPECS: Record<FacilityType, FacilitySpec> = {
   accel: {
     type: 'accel',
     name: '加速ブロック',
-    shortDesc: '1×1床 / 順方向:強加速・逆走:減速',
+    shortDesc: '1×1床 / 順方向:強加速・逆走:ブレーキ減速',
     spanCols: 1,
     spanRows: 1,
     height: 0.32,
@@ -292,66 +316,80 @@ export const UNIT_TYPE_LIST: UnitType[] = ['tank', 'power', 'sniper', 'tricker']
 export const EDITABLE_FACILITY_LIST: EditableFacilityType[] = [
   'block',
   'tower',
+  'springtrap',
   'bumper',
   'spike',
   'jumppad',
   'accel',
 ];
 
-// Every preset includes at least one 2x2 'block' so under Fog of War the opponent sees multiple 2x2 [?] silhouettes!
+/**
+ * 10x6 Half-Map Presets (localCol 0..9, localRow 0..5):
+ * Every map features a deliberate Kill-Zone Trap + Decoy 2x2 + Flanking Route!
+ */
 export const DEFAULT_HALF_MAPS: HalfMapPreset[] = [
   {
-    id: 'fortress_std',
-    name: '要塞フロント',
-    hqLocalCol: 5,
-    hqLocalRow: 2,
+    id: 'crossfire_trap',
+    name: '十字トラップ',
+    hqLocalCol: 6,
+    hqLocalRow: 3,
     items: [
-      { type: 'block', localCol: 1, localRow: 2, localYaw: 0 }, // Decoy 2x2 building!
-      { type: 'tower', localCol: 3, localRow: 1, localYaw: 0 }, // Climbable sniper perch!
-      { type: 'spike', localCol: 5, localRow: 0, localYaw: Math.PI },
-      { type: 'jumppad', localCol: 6, localRow: 1, localYaw: Math.PI },
-      { type: 'bumper', localCol: 0, localRow: 1, localYaw: Math.PI / 2 },
-    ],
+      { type: 'block', localCol: 1, localRow: 3, localYaw: 0 }, // Decoy 2x2 & Left Flank Cover (cost 2)
+      { type: 'tower', localCol: 4, localRow: 2, localYaw: 0 }, // Center Sniper Perch (cost 1)
+      { type: 'springtrap', localCol: 5, localRow: 1, localYaw: Math.PI / 2 }, // Flings intruder right into Spike/Bumper! (cost 2)
+      { type: 'bumper', localCol: 8, localRow: 1, localYaw: -Math.PI / 2 }, // Rebounds back into center! (cost 2)
+      { type: 'spike', localCol: 7, localRow: 2, localYaw: Math.PI }, // Center-Right Spike (cost 2)
+      { type: 'springtrap', localCol: 2, localRow: 1, localYaw: Math.PI / 2 }, // Left-approach trap (cost 2)
+      { type: 'jumppad', localCol: 4, localRow: 0, localYaw: Math.PI }, // Front aerial launcher (cost 1)
+      { type: 'tower', localCol: 0, localRow: 1, localYaw: 0 }, // Left wing watchtower (cost 1)
+    ], // Total cost = 13 / 14
   },
   {
-    id: 'sniper_highground',
-    name: '高台スナイプ陣',
+    id: 'sniper_citadel',
+    name: '高台スナイプ要塞',
+    hqLocalCol: 4,
+    hqLocalRow: 4,
+    items: [
+      { type: 'block', localCol: 7, localRow: 3, localYaw: 0 }, // Right decoy 2x2 (cost 2)
+      { type: 'block', localCol: 1, localRow: 2, localYaw: 0 }, // Left cover 2x2 (cost 2)
+      { type: 'tower', localCol: 3, localRow: 1, localYaw: 0 }, // Left-center Sniper Tower (cost 1)
+      { type: 'tower', localCol: 6, localRow: 1, localYaw: 0 }, // Right-center Sniper Tower (cost 1)
+      { type: 'springtrap', localCol: 4, localRow: 1, localYaw: -Math.PI / 2 }, // Flings into Left Tower/Spike (cost 2)
+      { type: 'springtrap', localCol: 5, localRow: 1, localYaw: Math.PI / 2 }, // Flings into Right Tower/Spike (cost 2)
+      { type: 'spike', localCol: 4, localRow: 2, localYaw: Math.PI }, // Mid Spike (cost 2)
+      { type: 'accel', localCol: 0, localRow: 1, localYaw: Math.PI }, // Left flank booster (cost 1)
+    ], // Total cost = 13 / 14
+  },
+  {
+    id: 'pinball_labyrinth',
+    name: 'バンパー迷宮',
     hqLocalCol: 2,
-    hqLocalRow: 2,
+    hqLocalRow: 3,
     items: [
-      { type: 'block', localCol: 5, localRow: 2, localYaw: 0 }, // Decoy 2x2 + Sniper roof!
-      { type: 'tower', localCol: 1, localRow: 1, localYaw: 0 },
-      { type: 'tower', localCol: 4, localRow: 1, localYaw: 0 },
-      { type: 'spike', localCol: 2, localRow: 0, localYaw: Math.PI },
-      { type: 'accel', localCol: 6, localRow: 0, localYaw: Math.PI },
-      { type: 'jumppad', localCol: 0, localRow: 2, localYaw: Math.PI },
-    ],
-  },
-  {
-    id: 'corridor_rebound',
-    name: 'バンパー回廊',
-    hqLocalCol: 5,
-    hqLocalRow: 2,
-    items: [
-      { type: 'block', localCol: 1, localRow: 1, localYaw: 0 },
-      { type: 'bumper', localCol: 7, localRow: 1, localYaw: -Math.PI / 2 },
-      { type: 'tower', localCol: 4, localRow: 1, localYaw: 0 },
-      { type: 'accel', localCol: 3, localRow: 0, localYaw: Math.PI },
-      { type: 'spike', localCol: 5, localRow: 1, localYaw: Math.PI },
-    ],
+      { type: 'block', localCol: 7, localRow: 3, localYaw: 0 }, // Right decoy 2x2 (cost 2)
+      { type: 'bumper', localCol: 1, localRow: 1, localYaw: Math.PI / 2 }, // Left pinball bumper (cost 2)
+      { type: 'bumper', localCol: 5, localRow: 1, localYaw: -Math.PI / 2 }, // Mid pinball bumper (cost 2)
+      { type: 'springtrap', localCol: 3, localRow: 0, localYaw: Math.PI / 2 }, // Launches into bumper corridor! (cost 2)
+      { type: 'spike', localCol: 3, localRow: 2, localYaw: Math.PI }, // Corridor Spike (cost 2)
+      { type: 'accel', localCol: 4, localRow: 1, localYaw: -Math.PI / 2 }, // Accelerates across corridor (cost 1)
+      { type: 'tower', localCol: 6, localRow: 2, localYaw: 0 }, // Overwatch tower (cost 1)
+      { type: 'jumppad', localCol: 8, localRow: 1, localYaw: -Math.PI / 2 }, // Right ambush launcher (cost 1)
+    ], // Total cost = 13 / 14
   },
   {
     id: 'custom_1',
-    name: 'カスタムマップ',
-    hqLocalCol: 3,
-    hqLocalRow: 2,
+    name: 'カスタム防衛陣',
+    hqLocalCol: 4,
+    hqLocalRow: 3,
     items: [
-      { type: 'block', localCol: 0, localRow: 2, localYaw: 0 },
-      { type: 'tower', localCol: 5, localRow: 1, localYaw: 0 },
-      { type: 'bumper', localCol: 6, localRow: 2, localYaw: -Math.PI / 2 },
-      { type: 'jumppad', localCol: 3, localRow: 0, localYaw: Math.PI },
-      { type: 'spike', localCol: 4, localRow: 0, localYaw: Math.PI },
-    ],
+      { type: 'block', localCol: 0, localRow: 3, localYaw: 0 }, // cost 2
+      { type: 'tower', localCol: 3, localRow: 1, localYaw: 0 }, // cost 1
+      { type: 'tower', localCol: 6, localRow: 1, localYaw: 0 }, // cost 1
+      { type: 'springtrap', localCol: 4, localRow: 1, localYaw: Math.PI / 2 }, // cost 2
+      { type: 'bumper', localCol: 8, localRow: 2, localYaw: -Math.PI / 2 }, // cost 2
+      { type: 'spike', localCol: 5, localRow: 2, localYaw: Math.PI }, // cost 2
+      { type: 'jumppad', localCol: 2, localRow: 1, localYaw: Math.PI }, // cost 1
+    ], // Total cost = 11 / 14
   },
 ];
 
@@ -359,8 +397,8 @@ export const STORY_STAGES: StoryStageDef[] = [
   {
     id: 'stage_1',
     stageNum: 1,
-    title: 'STAGE 1: 市街地偵察戦',
-    subtitle: '視界を広げて敵本丸の位置を突き止めろ',
+    title: 'STAGE 1: 十字トラップ偵察戦',
+    subtitle: '中央のバネ罠と監視線を読み、左翼ビルから裏をかけ',
     difficulty: 1,
     enemySquad: ['power', 'sniper', 'tricker'],
     enemyMap: DEFAULT_HALF_MAPS[0],
@@ -368,17 +406,17 @@ export const STORY_STAGES: StoryStageDef[] = [
   {
     id: 'stage_2',
     stageNum: 2,
-    title: 'STAGE 2: 不動の重装防衛線',
-    subtitle: 'アンカー特性を持つTANKの壁を崩せ',
+    title: 'STAGE 2: バンパー迷宮の重装壁',
+    subtitle: 'タンクで迎撃を受け止め、迷宮の側面ルートを突破せよ',
     difficulty: 2,
-    enemySquad: ['tank', 'tank', 'sniper'],
+    enemySquad: ['tank', 'power', 'sniper'],
     enemyMap: DEFAULT_HALF_MAPS[2],
   },
   {
     id: 'stage_3',
     stageNum: 3,
-    title: 'STAGE 3: 高台スナイパー要塞',
-    subtitle: 'ビル屋上からの遠距離狙撃をかいくぐれ',
+    title: 'STAGE 3: 双塔スナイパー監視網',
+    subtitle: '2本の高台から張られた狙撃ラインを遮蔽物で切り抜けろ',
     difficulty: 3,
     enemySquad: ['tank', 'sniper', 'sniper'],
     enemyMap: DEFAULT_HALF_MAPS[1],
@@ -386,8 +424,8 @@ export const STORY_STAGES: StoryStageDef[] = [
   {
     id: 'stage_4',
     stageNum: 4,
-    title: 'STAGE 4: 強襲トリッカー遊撃隊',
-    subtitle: '高速移動からの対空連携に注意せよ',
+    title: 'STAGE 4: 伏兵トリッカー迎撃陣',
+    subtitle: 'バネ罠からの対空連携を回避し、本丸へ敵を叩き込め',
     difficulty: 4,
     enemySquad: ['tricker', 'tricker', 'power'],
     enemyMap: DEFAULT_HALF_MAPS[3],
@@ -395,28 +433,30 @@ export const STORY_STAGES: StoryStageDef[] = [
   {
     id: 'stage_5',
     stageNum: 5,
-    title: 'STAGE 5: A級本丸・最終防衛区',
-    subtitle: '敵を本丸へ叩き込みコアを粉砕せよ',
+    title: 'STAGE 5: A級本丸・最終要塞区',
+    subtitle: '複合トラップと鉄壁迎撃の裏をかき、敵コアを粉砕せよ',
     difficulty: 5,
     enemySquad: ['tank', 'power', 'sniper'],
     enemyMap: {
       id: 'boss_map',
       name: '最終要塞',
-      hqLocalCol: 3,
-      hqLocalRow: 2,
+      hqLocalCol: 4,
+      hqLocalRow: 4,
       items: [
-        { type: 'block', localCol: 0, localRow: 2, localYaw: 0 },
-        { type: 'block', localCol: 6, localRow: 2, localYaw: 0 },
-        { type: 'tower', localCol: 2, localRow: 1, localYaw: 0 },
-        { type: 'tower', localCol: 5, localRow: 1, localYaw: 0 },
-        { type: 'spike', localCol: 3, localRow: 1, localYaw: Math.PI },
-        { type: 'spike', localCol: 4, localRow: 1, localYaw: Math.PI },
-      ],
+        { type: 'block', localCol: 0, localRow: 3, localYaw: 0 }, // cost 2
+        { type: 'block', localCol: 8, localRow: 3, localYaw: 0 }, // cost 2
+        { type: 'tower', localCol: 3, localRow: 2, localYaw: 0 }, // cost 1
+        { type: 'tower', localCol: 6, localRow: 2, localYaw: 0 }, // cost 1
+        { type: 'springtrap', localCol: 4, localRow: 1, localYaw: Math.PI / 2 }, // cost 2
+        { type: 'springtrap', localCol: 5, localRow: 1, localYaw: -Math.PI / 2 }, // cost 2
+        { type: 'spike', localCol: 2, localRow: 1, localYaw: Math.PI }, // cost 2
+        { type: 'bumper', localCol: 7, localRow: 1, localYaw: -Math.PI / 2 }, // cost 2
+      ], // Total cost = 14 / 14
     },
   },
 ];
 
-const MAPS_STORAGE_KEY = 'smash_borders_3d_half_maps_v2';
+const MAPS_STORAGE_KEY = 'smash_borders_3d_half_maps_v3_10x6';
 const DECK_STORAGE_KEY = 'smash_borders_3d_deck_v1';
 
 export function loadSavedHalfMaps(): HalfMapPreset[] {
