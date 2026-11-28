@@ -1,25 +1,34 @@
 export type PlayerId = 1 | 2;
 
-export type UnitType = 'power' | 'sniper' | 'tricker' | 'tank';
+export type UnitType = 'tank' | 'power' | 'sniper' | 'tricker';
 
-export type FacilityType = 'hq' | 'bumper' | 'accel' | 'jumppad' | 'spike' | 'block';
+export type FacilityType =
+  | 'hq'
+  | 'block'
+  | 'tower'
+  | 'bumper'
+  | 'accel'
+  | 'jumppad'
+  | 'spike';
 
 export type EditableFacilityType = Exclude<FacilityType, 'hq'>;
 
+export type LobbyTab = 'story' | 'map' | 'chara' | 'online' | 'local';
+
+export type BattleMode = 'story' | 'online_rank' | 'online_code' | 'local';
+
 /**
- * Game Flow & Explicit State Separation:
- * - setup       : P1 / P2 select pre-built half-map (or open map_edit) & 3-unit squad
- * - map_edit    : 3D 8x4 Half-Map Editor saved to localStorage
- * - placement   : P1 / P2 place 3 units onto their assembled half-map
- * - tactics     : State A (Overview camera: move unit, tap attackable enemy OR enemy HQ -> State B, or Wait)
- * - smash_aim   : State B (TPS camera behind attacker, swipe angle, 3D parabola + hit reticle, timing gauge + SMASH! / Cancel)
- * - physics     : State C (3D flight, Tank anchor stop, HQ crash damage, cuboid side/roof bounce, ally follow-ups -> next turn State A)
- * - game_over   : Victory by Enemy Annihilation OR HQ Destruction
+ * Game Flow:
+ * - lobby       : Pre-battle Home UI with 5 bottom tabs (Story, Map, Chara, Online, Local)
+ * - handoff     : Turn privacy curtain for Local 2P Pass & Play (protects Fog of War)
+ * - tactics     : State A — 2D Tactical Map View (Blue circles = move range, Red circles = attack targets, Fog of War)
+ * - smash_aim   : State B — Fullscreen 3D TPS Smash/Snipe View (Fan, swipe angle, parabola + reticle, timing gauge)
+ * - physics     : State C — Fullscreen 3D Physics & Chain View -> returns to State A
+ * - game_over   : Battle Result (Story clear / Online trophy gain / Local winner)
  */
 export type GamePhase =
-  | 'setup'
-  | 'map_edit'
-  | 'placement'
+  | 'lobby'
+  | 'handoff'
   | 'tactics'
   | 'smash_aim'
   | 'physics'
@@ -41,6 +50,12 @@ export interface GridCoord {
   row: number; // 0..7
 }
 
+export interface ReachableCell extends GridCoord {
+  cost: number;
+  elevation: number;
+  isClimb: boolean;
+}
+
 export interface Vec3 {
   x: number;
   y: number;
@@ -51,12 +66,15 @@ export interface UnitSpec {
   type: UnitType;
   name: string;
   roleLabel: string;
+  detailDesc: string;
   moveRange: number;
+  attackRange: number; // 1 = melee (8-adjacent), 4 = Sniper ranged!
+  isRanged: boolean;
   radius: number;
   height: number;
   mass: number;
-  knockbackResist: number; // 1.0 = normal, 0.34 = Tank heavy knockback resistance!
-  isAnchor: boolean; // Catches & stops flying teammates!
+  knockbackResist: number;
+  isAnchor: boolean;
   maxHp: number;
   smashDamage: number;
   smashHorizontalSpeed: number;
@@ -73,6 +91,8 @@ export interface UnitState {
   hp: number;
   maxHp: number;
   moveRange: number;
+  attackRange: number;
+  isRanged: boolean;
   radius: number;
   height: number;
   mass: number;
@@ -81,7 +101,7 @@ export interface UnitState {
   col: number;
   row: number;
   x: number;
-  y: number;
+  y: number; // Ground = 0, Rooftop = facility.height!
   z: number;
   vx: number;
   vy: number;
@@ -109,6 +129,7 @@ export interface FacilitySpec {
   spanRows: number;
   height: number;
   blocksMovement: boolean;
+  climbable: boolean; // Units can climb onto roof by spending +1 extra move cost!
   cost: number;
   maxDurability: number;
 }
@@ -128,27 +149,36 @@ export interface FacilityState {
   yaw: number;
   height: number;
   blocksMovement: boolean;
+  climbable: boolean;
   durability: number;
   maxDurability: number;
   animTimer: number;
+  revealedBy: Record<PlayerId, boolean>; // Fog of war: presence known, type unknown until scouted!
 }
 
-/**
- * Half-board map blueprint (8 cols x 4 localRows: localRow 0 = center frontline, localRow 3 = back wall).
- */
 export interface HalfMapPlacement {
   type: EditableFacilityType;
-  localCol: number; // 0..7
-  localRow: number; // 0..3
-  localYaw: number; // Multiples of PI/2 (Math.PI = facing opponent in P1 view)
+  localCol: number;
+  localRow: number;
+  localYaw: number;
 }
 
 export interface HalfMapPreset {
   id: string;
   name: string;
-  hqLocalCol: number; // 2x2 HQ occupies localCol..localCol+1, localRow..localRow+1
-  hqLocalRow: number; // 1 or 2 (so 2x2 stays inside 0..3)
+  hqLocalCol: number;
+  hqLocalRow: number;
   items: HalfMapPlacement[];
+}
+
+export interface StoryStageDef {
+  id: string;
+  stageNum: number;
+  title: string;
+  subtitle: string;
+  difficulty: number; // 1..5
+  enemySquad: UnitType[];
+  enemyMap: HalfMapPreset;
 }
 
 export type SmashTarget =
@@ -167,6 +197,7 @@ export interface TrajectoryResult {
 export interface PhysicsEvent {
   kind:
     | 'smash'
+    | 'snipe_shot'
     | 'hq_direct_smash'
     | 'hq_crash'
     | 'hq_destroy'
@@ -223,4 +254,6 @@ export interface SaveData {
   bestComboEver: number;
   totalMatches: number;
   totalAerialKos: number;
+  clearedStages: string[];
+  trophies: number;
 }

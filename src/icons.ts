@@ -12,29 +12,54 @@ export const ICONS = {
   wait: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>`,
   editMap: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>`,
   erase: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>`,
+  tabMap: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/></svg>`,
+  tabChara: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 4v5c0 5-3.5 8.2-7 9.5C8.5 20.2 5 17 5 12V7l7-4z"/><circle cx="12" cy="11" r="2.6"/></svg>`,
+  tabStory: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15 8.5 22 9.3 17 14 18.3 21 12 17.6 5.7 21 7 14 2 9.3 9 8.5 12 2"/></svg>`,
+  tabOnline: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18"/></svg>`,
+  tabLocal: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="3.5"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a3.5 3.5 0 0 1 0 6.75"/></svg>`,
+  climb: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19h4v-4h4v-4h4V7h4"/><polyline points="7 8 12 3 17 8"/></svg>`,
+  copy: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+  eye: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>`,
+  starFill: `<svg viewBox="0 0 20 20" fill="currentColor"><polygon points="10 1.5 12.6 6.8 18.5 7.6 14.2 11.7 15.3 17.6 10 14.8 4.7 17.6 5.8 11.7 1.5 7.6 7.4 6.8 10 1.5"/></svg>`,
+  retreat: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`,
 };
+
+export function getUnknownFacilitySvg(is2x2: boolean): string {
+  if (is2x2) {
+    return `<svg viewBox="0 0 64 64" fill="none">
+      <rect x="6" y="6" width="52" height="52" rx="6" fill="rgba(30,41,59,0.9)" stroke="#64748b" stroke-width="2.2" stroke-dasharray="5 3"/>
+      <path d="M25 24.5a7.5 7.5 0 1 1 11.2 6.5c-2.3 1.4-3.7 2.8-3.7 5.5v1.5" stroke="#cbd5e1" stroke-width="3.4" stroke-linecap="round"/>
+      <circle cx="32.5" cy="45.5" r="2.4" fill="#cbd5e1"/>
+    </svg>`;
+  }
+  return `<svg viewBox="0 0 44 44" fill="none">
+    <rect x="6" y="6" width="32" height="32" rx="4" fill="rgba(30,41,59,0.9)" stroke="#64748b" stroke-width="2" stroke-dasharray="4 3"/>
+    <path d="M17.5 17a5 5 0 1 1 7.4 4.3c-1.5 1-2.4 1.9-2.4 3.7v1" stroke="#cbd5e1" stroke-width="2.6" stroke-linecap="round"/>
+    <circle cx="22.5" cy="31.5" r="1.8" fill="#cbd5e1"/>
+  </svg>`;
+}
 
 export function getUnitSvg(type: UnitType): string {
   switch (type) {
     case 'tank':
       return `<svg viewBox="0 0 40 40" fill="none">
         <polygon points="20,27 34,31 20,36 6,31" fill="rgba(245,158,11,0.28)" stroke="#f59e0b" stroke-width="1.8"/>
-        <path d="M11 10h18v11c0 6-9 10-9 10s-9-4-9-10V10z" fill="currentColor" fill-opacity="0.9" stroke="#fff" stroke-width="1.7"/>
+        <path d="M11 10h18v11c0 6-9 10-9 10s-9-4-9-10V10z" fill="currentColor" fill-opacity="0.92" stroke="#fff" stroke-width="1.7"/>
       </svg>`;
     case 'power':
       return `<svg viewBox="0 0 40 40" fill="none">
         <ellipse cx="20" cy="31" rx="15" ry="5" fill="rgba(239,68,68,0.28)" stroke="#ef4444" stroke-width="1.8"/>
-        <circle cx="20" cy="19" r="10.5" fill="currentColor" fill-opacity="0.88" stroke="#fff" stroke-width="1.6"/>
+        <circle cx="20" cy="19" r="10.5" fill="currentColor" fill-opacity="0.9" stroke="#fff" stroke-width="1.6"/>
       </svg>`;
     case 'sniper':
       return `<svg viewBox="0 0 40 40" fill="none">
-        <rect x="17" y="2" width="6" height="20" rx="2" fill="rgba(52,211,153,0.35)" stroke="#34d399" stroke-width="1.4"/>
-        <rect x="13" y="17" width="14" height="16" rx="5" fill="currentColor" fill-opacity="0.88" stroke="#fff" stroke-width="1.6"/>
+        <rect x="17" y="2" width="6" height="20" rx="2" fill="rgba(52,211,153,0.38)" stroke="#34d399" stroke-width="1.5"/>
+        <rect x="13" y="17" width="14" height="16" rx="5" fill="currentColor" fill-opacity="0.9" stroke="#fff" stroke-width="1.6"/>
       </svg>`;
     case 'tricker':
       return `<svg viewBox="0 0 40 40" fill="none">
-        <ellipse cx="20" cy="11" rx="14" ry="5" fill="rgba(59,130,246,0.22)" stroke="#60a5fa" stroke-width="2"/>
-        <polygon points="20,17 28,26 20,35 12,26" fill="currentColor" fill-opacity="0.9" stroke="#fff" stroke-width="1.6"/>
+        <ellipse cx="20" cy="11" rx="14" ry="5" fill="rgba(59,130,246,0.24)" stroke="#60a5fa" stroke-width="2"/>
+        <polygon points="20,17 28,26 20,35 12,26" fill="currentColor" fill-opacity="0.92" stroke="#fff" stroke-width="1.6"/>
       </svg>`;
   }
 }
@@ -43,15 +68,28 @@ export function getFacilitySvg(type: FacilityType): string {
   switch (type) {
     case 'hq':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="8" y="14" width="28" height="22" rx="3" fill="#1e293b" stroke="#fde047" stroke-width="2"/>
+        <rect x="7" y="12" width="30" height="24" rx="3" fill="#1e293b" stroke="#fde047" stroke-width="2.2"/>
         <circle cx="22" cy="24" r="6.5" fill="#fde047"/>
-        <path d="M15 14V9h14v5" stroke="#fde047" stroke-width="2"/>
+        <path d="M15 12V7h14v5" stroke="#fde047" stroke-width="2"/>
+      </svg>`;
+    case 'block':
+      return `<svg viewBox="0 0 44 44" fill="none">
+        <rect x="6" y="8" width="32" height="28" rx="3" fill="#334155" stroke="#94a3b8" stroke-width="2"/>
+        <line x1="22" y1="8" x2="22" y2="36" stroke="#64748b" stroke-width="1.3"/>
+        <line x1="6" y1="22" x2="38" y2="22" stroke="#64748b" stroke-width="1.3"/>
+        <path d="M15 28h5v-5h5v-5h4" stroke="#38bdf8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>`;
+    case 'tower':
+      return `<svg viewBox="0 0 44 44" fill="none">
+        <rect x="10" y="9" width="24" height="26" rx="3" fill="#1e3a5f" stroke="#38bdf8" stroke-width="2"/>
+        <rect x="13" y="12" width="18" height="6" rx="1.5" fill="rgba(56,189,248,0.32)"/>
+        <path d="M15 30h4v-4h4v-4h5" stroke="#7dd3fc" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     case 'bumper':
       return `<svg viewBox="0 0 44 44" fill="none">
         <rect x="9" y="8" width="26" height="28" rx="2" fill="#27272a" stroke="#52525b" stroke-width="1.6"/>
-        <rect x="9" y="29" width="26" height="7" rx="1" fill="#00ffa3"/>
-        <path d="M16 24l6-5 6 5" stroke="#00ffa3" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="9" y="8" width="26" height="7" rx="1" fill="#00ffa3"/>
+        <path d="M16 26l6-6 6 6" stroke="#00ffa3" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     case 'accel':
       return `<svg viewBox="0 0 44 44" fill="none">
@@ -67,12 +105,6 @@ export function getFacilitySvg(type: FacilityType): string {
       return `<svg viewBox="0 0 44 44" fill="none">
         <rect x="10" y="13" width="24" height="22" rx="2" fill="rgba(239,68,68,0.38)" stroke="#ef4444" stroke-width="2"/>
         <path d="M16 13l3-6 3 6m4 0l3-6 3 6" stroke="#fca5a5" stroke-width="1.8" stroke-linejoin="round"/>
-      </svg>`;
-    case 'block':
-      return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="7" y="9" width="30" height="26" rx="2" fill="#334155" stroke="#94a3b8" stroke-width="1.8"/>
-        <line x1="22" y1="9" x2="22" y2="35" stroke="#64748b" stroke-width="1.4"/>
-        <line x1="7" y1="22" x2="37" y2="22" stroke="#64748b" stroke-width="1.4"/>
       </svg>`;
   }
 }

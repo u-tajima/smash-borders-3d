@@ -3,46 +3,67 @@ import {
   ACHIEVEMENTS,
   evaluateAchievements,
   loadSaveData,
+  recordStageClear,
+  updateTrophies,
 } from './achievements';
 import {
+  chooseCpuAction,
+  decodeDefenseCode,
+  encodeDefenseCode,
+  generateRankedOpponent,
+} from './ai';
+import {
   cellToWorld,
+  DEFAULT_HALF_MAPS,
   EDITABLE_FACILITY_LIST,
   evaluateTimingGauge,
   FACILITY_SPECS,
   GRID,
+  loadPlayerConfig,
   loadSavedHalfMaps,
   MAP_BUDGET_MAX,
   saveHalfMaps,
+  savePlayerConfig,
   spanToWorldCenter,
+  STORY_STAGES,
   TEAM_COLORS,
   UNIT_SPECS,
   UNIT_TYPE_LIST,
 } from './constants';
-import { getFacilitySvg, getUnitSvg, ICONS } from './icons';
+import {
+  getFacilitySvg,
+  getUnitSvg,
+  getUnknownFacilitySvg,
+  ICONS,
+} from './icons';
 import {
   computeHalfMapCost,
   computeReachableCells,
-  getAdjacentEnemies,
+  computeVisionCells,
+  getAttackableTargets,
   getComboMultiplier,
   getFacilityCells,
-  isCellAdjacentToFacility,
+  isEnemyUnitVisible,
   PhysicsWorld,
   TurnPhysicsContext,
+  updateFogOfWar,
   validateHalfMap,
 } from './physics';
 import { Scene3D } from './scene3d';
 import {
   AchievementDef,
-  EditableFacilityType,
+  BattleMode,
   FacilityState,
   FacilityType,
   GamePhase,
-  GridCoord,
   HalfMapPreset,
+  LobbyTab,
   MatchStats,
   PhysicsEvent,
   PlayerId,
+  ReachableCell,
   SmashTarget,
+  StoryStageDef,
   UnitState,
   UnitType,
   VictoryReason,
@@ -67,42 +88,59 @@ class SmashBordersGame {
     { root: HTMLElement; fill: HTMLElement; lbl: HTMLElement }
   >();
 
-  private phase: GamePhase = 'setup';
+  // Pre-Battle Home Lobby & Battle Mode State
+  private phase: GamePhase = 'lobby';
+  private activeLobbyTab: LobbyTab = 'story';
+  private battleMode: BattleMode = 'story';
+  private currentStoryStage: StoryStageDef = STORY_STAGES[0];
+  private cpuDifficulty = 2;
+  private rivalLabel = 'CPU';
+  private lastTrophyDelta: number | null = null;
+  private isMatchmaking = false;
+  private friendCodeInput = '';
+  private statusNotice = '';
+
   private activePlayer: PlayerId = 1;
   private winner: PlayerId | null = null;
   private victoryReason: VictoryReason = 'annihilation';
 
-  // Saved Pre-Built Half-Maps & Match Setup
+  // Saved Pre-Built Half-Maps & Player Deck
   private savedMaps: HalfMapPreset[] = loadSavedHalfMaps();
-  private selectedMapIdx: Record<PlayerId, number> = { 1: 0, 2: 0 };
-  private teamDrafts: Record<PlayerId, UnitType[]> = {
-    1: ['tank', 'sniper', 'tricker'],
-    2: ['tank', 'power', 'tricker'],
-  };
-  private focusedRosterType: UnitType = 'tank';
+  private playerMapIdx = 0;
+  private playerSquad: UnitType[] = ['tank', 'sniper', 'tricker'];
+  private activeDeckSlotIdx = 0;
+  private inspectedUnitType: UnitType = 'sniper';
 
-  // 3D Map Editor State (8x4 Half-Board)
-  private editingMapSlotIdx = 0;
+  // Local 1v1 Pass & Play Config
+  private localEditPlayer: PlayerId = 1;
+  private localMaps: Record<PlayerId, number> = { 1: 0, 2: 1 };
+  private localSquads: Record<PlayerId, UnitType[]> = {
+    1: ['tank', 'sniper', 'tricker'],
+    2: ['tank', 'power', 'sniper'],
+  };
+  private localSlotIdx = 0;
+
+  // Map Tab Editor State (8x4 Half-Board)
   private editingPreset: HalfMapPreset = structuredClone(this.savedMaps[0]);
-  private editorTool: MapEditTool = 'block';
+  private editorTool: MapEditTool = 'tower';
   private editorYaw = Math.PI;
-  private editorHoverCol = 2;
-  private editorHoverRow = 5;
+  private editorError = '';
 
   // Entities
   private units: UnitState[] = [];
   private facilities: FacilityState[] = [];
   private nextEntitySeq = 1;
 
-  // State A: Tactics (Move & Select Target — NO mid-match facility building!)
+  // State A: 2D Tactical Map View (Fog of War + Blue Move Circles + Red Attack Circles)
   private selectedUnitId: string | null = null;
-  private reachableCells: GridCoord[] = [];
-  private destCol = 0;
-  private destRow = 0;
-  private destYaw = 0;
-  private adjacentEnemies: UnitState[] = [];
+  private turnMovedUnitId: string | null = null;
+  private reachableCells: ReachableCell[] = [];
+  private attackableEnemies: UnitState[] = [];
+  private attackableHq: FacilityState | null = null;
+  private visionCells: Set<string> = new Set();
+  private cpuThinkTimer = -1;
 
-  // State B: Smash Screen (TPS View + Swipe Angle + Oscillating Timing Gauge)
+  // State B: Fullscreen 3D TPS Smash Screen
   private smashTarget: SmashTarget | null = null;
   private aimOffsetRatio = 0;
   private swipeStartRatio = 0;
@@ -111,7 +149,7 @@ class SmashBordersGame {
   private smashFiredLock = false;
   private aimHitsEnemyHq = false;
 
-  // State C: Physics & Chain
+  // State C: Fullscreen 3D Physics & Chain
   private turnCtx: TurnPhysicsContext | null = null;
   private displayCombo = 0;
   private hitStopRemaining = 0;
@@ -122,6 +160,7 @@ class SmashBordersGame {
     fromY: number;
     fromZ: number;
     toX: number;
+    toY: number;
     toZ: number;
   }[] = [];
   private settleTimer = -1;
@@ -130,21 +169,25 @@ class SmashBordersGame {
   private showAchievementsModal = false;
   private toasts: AchievementDef[] = [];
 
-  // Pointer / Touch State
+  // Pointer State for 3D Smash Screen
   private activePointers = new Map<number, { x: number; y: number }>();
-  private lastPinchDist = 0;
   private pointerStartX = 0;
-  private pointerMovedDist = 0;
 
   constructor() {
     this.canvasWrap = document.getElementById('canvas-wrap')!;
     this.popupLayer = document.getElementById('popup-layer')!;
     this.uiRoot = document.getElementById('ui-root')!;
 
-    this.scene3d = new Scene3D(this.canvasWrap);
+    const cfg = loadPlayerConfig();
+    this.playerMapIdx = cfg.mapIdx;
+    this.playerSquad = [...cfg.squad];
+    this.localMaps[1] = cfg.mapIdx;
+    this.localSquads[1] = [...cfg.squad];
+    this.editingPreset = structuredClone(this.savedMaps[this.playerMapIdx]);
 
+    this.scene3d = new Scene3D(this.canvasWrap);
     this.bindCanvasPointers();
-    this.startNewMatch();
+    this.enterLobby();
 
     let lastTime = performance.now();
     const loop = (now: number) => {
@@ -168,42 +211,113 @@ class SmashBordersGame {
     };
   }
 
-  private startNewMatch(): void {
-    this.savedMaps = loadSavedHalfMaps();
-    this.phase = 'setup';
+  private isCpuMatch(): boolean {
+    return this.battleMode !== 'local';
+  }
+
+  /**
+   * Returns whose perspective Fog of War should use right now:
+   * - Story / Online: always Player 1 (human)
+   * - Local Pass & Play: current `activePlayer`
+   */
+  private getViewerPlayer(): PlayerId {
+    return this.isCpuMatch() ? 1 : this.activePlayer;
+  }
+
+  private enterLobby(tab?: LobbyTab): void {
+    if (tab) this.activeLobbyTab = tab;
+    this.phase = 'lobby';
+    this.isMatchmaking = false;
+    this.cpuThinkTimer = -1;
+    this.selectedUnitId = null;
+    this.turnMovedUnitId = null;
+    this.smashTarget = null;
+    this.turnCtx = null;
+    this.clearOverlayTags();
+    this.scene3d.updateSmashAimVisuals(null);
+    this.scene3d.setBuildGhost(null, 0, 0, 0, true);
+
+    this.refreshLobby3DBackdrop();
+    this.renderUI();
+  }
+
+  private refreshLobby3DBackdrop(): void {
+    this.units = [];
+    this.facilities = [];
+    const activeMap =
+      this.activeLobbyTab === 'map'
+        ? this.editingPreset
+        : this.savedMaps[this.playerMapIdx];
+    this.spawnHalfMapForPlayer(1, activeMap);
+    this.spawnHalfMapForPlayer(2, DEFAULT_HALF_MAPS[1]);
+    for (const f of this.facilities) {
+      f.revealedBy[1] = true;
+      f.revealedBy[2] = true;
+    }
+    if (this.activeLobbyTab === 'map') {
+      this.scene3d.setMapEditMode();
+    } else {
+      this.scene3d.setOverviewMode(1, false);
+    }
+  }
+
+  // ===========================================================================
+  // Battle Initialization (Dual Pre-Built Maps + Auto-Deployed Squads + Fog)
+  // ===========================================================================
+  private startBattle(opts: {
+    mode: BattleMode;
+    p1Squad: UnitType[];
+    p1Map: HalfMapPreset;
+    p2Squad: UnitType[];
+    p2Map: HalfMapPreset;
+    cpuDifficulty?: number;
+    rivalLabel?: string;
+    stage?: StoryStageDef;
+  }): void {
+    this.battleMode = opts.mode;
+    if (opts.stage) this.currentStoryStage = opts.stage;
+    this.cpuDifficulty = opts.cpuDifficulty ?? 2;
+    this.rivalLabel = opts.rivalLabel ?? 'CPU';
+    this.lastTrophyDelta = null;
+
     this.activePlayer = 1;
     this.winner = null;
     this.units = [];
     this.facilities = [];
     this.selectedUnitId = null;
+    this.turnMovedUnitId = null;
     this.smashTarget = null;
     this.reachableCells = [];
-    this.adjacentEnemies = [];
+    this.attackableEnemies = [];
+    this.attackableHq = null;
     this.displayCombo = 0;
     this.hitStopRemaining = 0;
     this.postKoDelay = -1;
     this.settleGlides = [];
     this.settleTimer = -1;
+    this.cpuThinkTimer = -1;
     this.turnCtx = null;
     this.matchStats = this.freshMatchStats();
 
     this.clearOverlayTags();
-    this.assembleDualMaps();
-    this.scene3d.setBuildGhost(null, 0, 0, 0, true);
-    this.scene3d.updateSmashAimVisuals(null);
-    this.syncGridOverlays();
-    this.scene3d.cameraLocked = false;
-    this.scene3d.setOverviewMode(1, true);
-    this.renderUI();
-  }
+    this.spawnHalfMapForPlayer(1, opts.p1Map);
+    this.spawnHalfMapForPlayer(2, opts.p2Map);
+    this.autoDeploySquad(1, opts.p1Squad);
+    this.autoDeploySquad(2, opts.p2Squad);
 
-  /**
-   * Instantiates P1's pre-built 8x4 map on rows 4..7 and P2's pre-built 8x4 map (rotated 180 deg) on rows 0..3!
-   */
-  private assembleDualMaps(): void {
-    this.facilities = [];
-    this.spawnHalfMapForPlayer(1, this.savedMaps[this.selectedMapIdx[1]]);
-    this.spawnHalfMapForPlayer(2, this.savedMaps[this.selectedMapIdx[2]]);
+    // Initial Fog of War update for both teams
+    updateFogOfWar(1, this.units, this.facilities);
+    updateFogOfWar(2, this.units, this.facilities);
+
+    this.scene3d.updateSmashAimVisuals(null);
+    this.scene3d.setOverviewMode(1, true);
+
+    if (this.battleMode === 'local') {
+      this.phase = 'handoff';
+      this.renderUI();
+    } else {
+      this.beginTurnFor(1);
+    }
   }
 
   private spawnHalfMapForPlayer(player: PlayerId, preset: HalfMapPreset): void {
@@ -215,18 +329,14 @@ class SmashBordersGame {
     ) => {
       const spec = FACILITY_SPECS[type];
       const col =
-        player === 1
-          ? localCol
-          : GRID.cols - spec.spanCols - localCol;
+        player === 1 ? localCol : GRID.cols - spec.spanCols - localCol;
       const row =
-        player === 1
-          ? 4 + localRow
-          : 4 - spec.spanRows - localRow;
+        player === 1 ? 4 + localRow : 4 - spec.spanRows - localRow;
       const yaw = player === 1 ? localYaw : localYaw + Math.PI;
       const center = spanToWorldCenter(col, row, spec.spanCols, spec.spanRows);
 
       this.facilities.push({
-        id: `fac_p${player}_${this.nextEntitySeq++}`,
+        id: `fac_${this.nextEntitySeq++}`,
         owner: player,
         type,
         col,
@@ -240,9 +350,14 @@ class SmashBordersGame {
         yaw,
         height: spec.height,
         blocksMovement: spec.blocksMovement,
+        climbable: spec.climbable,
         durability: spec.maxDurability,
         maxDurability: spec.maxDurability,
         animTimer: 0,
+        revealedBy: {
+          1: player === 1,
+          2: player === 2,
+        },
       });
     };
 
@@ -252,247 +367,65 @@ class SmashBordersGame {
     }
   }
 
-  /**
-   * Opens the interactive 3D 8x4 Half-Map Editor for the currently selected map slot!
-   */
-  private openMapEditor(): void {
-    this.editingMapSlotIdx = this.selectedMapIdx[this.activePlayer];
-    this.editingPreset = structuredClone(this.savedMaps[this.editingMapSlotIdx]);
-    this.phase = 'map_edit';
-    this.editorTool = 'block';
-    this.editorYaw = Math.PI;
-    this.editorHoverCol = 2;
-    this.editorHoverRow = 5;
-
-    this.rebuildMapEditorPreview();
-    this.scene3d.setMapEditMode();
-    this.syncGridOverlays();
-    this.renderUI();
-  }
-
-  private rebuildMapEditorPreview(): void {
-    this.facilities = [];
-    this.spawnHalfMapForPlayer(1, this.editingPreset);
-    this.syncEditorGhost();
-  }
-
-  private syncEditorGhost(): void {
-    if (this.phase !== 'map_edit' || this.editorTool === 'erase') {
-      this.scene3d.setBuildGhost(null, 0, 0, 0, true);
-      return;
-    }
-    const spec = FACILITY_SPECS[this.editorTool];
-    const minRow = this.editorTool === 'hq' ? 5 : 4;
-    const maxRow = 8 - spec.spanRows;
-    const col = clamp(this.editorHoverCol, 0, GRID.cols - spec.spanCols);
-    const row = clamp(this.editorHoverRow, minRow, maxRow);
-    this.scene3d.setBuildGhost(this.editorTool, col, row, this.editorYaw, true);
-  }
-
-  private applyEditorTapAt(col: number, row: number): void {
-    if (row < 4 || row >= 8) return;
-    const localRow = row - 4;
-    this.editorHoverCol = col;
-    this.editorHoverRow = row;
-
-    // Check if an existing item occupies (col, localRow)
-    const existingIdx = this.editingPreset.items.findIndex((it) => {
-      const sp = FACILITY_SPECS[it.type];
-      return (
-        col >= it.localCol &&
-        col < it.localCol + sp.spanCols &&
-        localRow >= it.localRow &&
-        localRow < it.localRow + sp.spanRows
-      );
-    });
-
-    if (this.editorTool === 'erase') {
-      if (existingIdx >= 0) {
-        this.editingPreset.items.splice(existingIdx, 1);
-        this.rebuildMapEditorPreview();
-        this.renderUI();
-      }
-      return;
-    }
-
-    if (this.editorTool === 'hq') {
-      const nc = clamp(col, 0, GRID.cols - 2);
-      const nlRow = clamp(localRow, 1, 2);
-      // Remove any items overlapping the new 2x2 HQ footprint
-      this.editingPreset.hqLocalCol = nc;
-      this.editingPreset.hqLocalRow = nlRow;
-      this.editingPreset.items = this.editingPreset.items.filter((it) => {
-        const sp = FACILITY_SPECS[it.type];
-        const cells = getFacilityCells({
-          col: it.localCol,
-          row: it.localRow,
-          spanCols: sp.spanCols,
-          spanRows: sp.spanRows,
-        });
-        return !cells.some(
-          (c) =>
-            c.col >= nc &&
-            c.col < nc + 2 &&
-            c.row >= nlRow &&
-            c.row < nlRow + 2
-        );
-      });
-      this.rebuildMapEditorPreview();
-      this.renderUI();
-      return;
-    }
-
-    // Clicking an existing item of the same type rotates it; clicking another item removes it to make room
-    if (existingIdx >= 0) {
-      const existing = this.editingPreset.items[existingIdx];
-      if (existing.type === this.editorTool) {
-        existing.localYaw -= Math.PI / 2;
-      } else {
-        this.editingPreset.items.splice(existingIdx, 1);
-      }
-      this.rebuildMapEditorPreview();
-      this.renderUI();
-      return;
-    }
-
-    const spec = FACILITY_SPECS[this.editorTool];
-    const placeCol = clamp(col, 0, GRID.cols - spec.spanCols);
-    const placeLocalRow = clamp(localRow, 0, 4 - spec.spanRows);
-
-    // Check cost limit before adding
-    const curCost = computeHalfMapCost(this.editingPreset);
-    if (curCost + spec.cost > MAP_BUDGET_MAX) {
-      this.syncEditorGhost();
-      this.renderUI();
-      return;
-    }
-
-    // Check overlap with HQ or other items
-    const newCells = getFacilityCells({
-      col: placeCol,
-      row: placeLocalRow,
-      spanCols: spec.spanCols,
-      spanRows: spec.spanRows,
-    });
-    const hqCells = getFacilityCells({
-      col: this.editingPreset.hqLocalCol,
-      row: this.editingPreset.hqLocalRow,
-      spanCols: 2,
-      spanRows: 2,
-    });
-    const overlapsHq = newCells.some((nc) =>
-      hqCells.some((hc) => hc.col === nc.col && hc.row === nc.row)
-    );
-    if (overlapsHq) return;
-
-    const overlapsItem = this.editingPreset.items.some((it) => {
-      const sp = FACILITY_SPECS[it.type];
-      const icells = getFacilityCells({
-        col: it.localCol,
-        row: it.localRow,
-        spanCols: sp.spanCols,
-        spanRows: sp.spanRows,
-      });
-      return newCells.some((nc) =>
-        icells.some((ic) => ic.col === nc.col && ic.row === nc.row)
-      );
-    });
-    if (overlapsItem) return;
-
-    this.editingPreset.items.push({
-      type: this.editorTool as EditableFacilityType,
-      localCol: placeCol,
-      localRow: placeLocalRow,
-      localYaw: this.editorYaw,
-    });
-
-    this.rebuildMapEditorPreview();
-    this.renderUI();
-  }
-
-  private saveAndExitMapEditor(): void {
-    const check = validateHalfMap(this.editingPreset);
-    if (!check.valid) return;
-
-    this.savedMaps[this.editingMapSlotIdx] = structuredClone(this.editingPreset);
-    saveHalfMaps(this.savedMaps);
-
-    this.phase = 'setup';
-    this.scene3d.setBuildGhost(null, 0, 0, 0, true);
-    this.assembleDualMaps();
-    this.scene3d.setOverviewMode(this.activePlayer);
-    this.syncGridOverlays();
-    this.renderUI();
-  }
-
-  private cancelMapEditor(): void {
-    this.phase = 'setup';
-    this.scene3d.setBuildGhost(null, 0, 0, 0, true);
-    this.assembleDualMaps();
-    this.scene3d.setOverviewMode(this.activePlayer);
-    this.syncGridOverlays();
-    this.renderUI();
-  }
-
-  private findEmptySpawnCells(player: PlayerId, count: number): GridCoord[] {
-    const rows = player === 1 ? [6, 5, 7] : [1, 2, 0];
-    const prefCols = [1, 4, 6, 2, 5, 0, 7, 3];
-    const blocked = new Set<string>();
-
+  private autoDeploySquad(player: PlayerId, squad: UnitType[]): void {
+    const occupied = new Set<string>();
     for (const f of this.facilities) {
-      if (f.durability <= 0) continue;
-      for (const fc of getFacilityCells(f)) {
-        blocked.add(`${fc.col},${fc.row}`);
+      for (const c of getFacilityCells(f)) {
+        occupied.add(`${c.col},${c.row}`);
       }
     }
     for (const u of this.units) {
-      if (u.alive) blocked.add(`${u.col},${u.row}`);
+      occupied.add(`${u.col},${u.row}`);
     }
 
-    const out: GridCoord[] = [];
-    for (const r of rows) {
-      for (const c of prefCols) {
-        const key = `${c},${r}`;
-        if (!blocked.has(key)) {
-          out.push({ col: c, row: r });
-          blocked.add(key);
-          if (out.length >= count) return out;
+    // Deploy from backline first so enemy 2x2 HQ & 2x2 decoy buildings start shrouded in Fog of War!
+    const preferredCols = [3, 4, 2, 5, 1, 6, 0, 7];
+    const candidateRows = player === 1 ? [7, 6, 5] : [0, 1, 2];
+
+    for (const uType of squad) {
+      let chosenCol = 0;
+      let chosenRow = candidateRows[0];
+      let found = false;
+
+      for (const r of candidateRows) {
+        for (const c of preferredCols) {
+          const key = `${c},${r}`;
+          if (!occupied.has(key)) {
+            chosenCol = c;
+            chosenRow = r;
+            occupied.add(key);
+            found = true;
+            break;
+          }
         }
+        if (found) break;
       }
-    }
-    return out;
-  }
 
-  private spawnPlayerSquad(player: PlayerId, types: UnitType[]): void {
-    const defaultYaw = player === 1 ? Math.PI : 0;
-    const spots = this.findEmptySpawnCells(player, 3);
-
-    for (let i = 0; i < 3; i++) {
-      const t = types[i];
-      const spec = UNIT_SPECS[t];
-      const spot = spots[i] ?? { col: i * 2, row: player === 1 ? 6 : 1 };
-      const pos = cellToWorld(spot.col, spot.row);
-      const u: UnitState = {
+      const spec = UNIT_SPECS[uType];
+      const world = cellToWorld(chosenCol, chosenRow);
+      this.units.push({
         id: `u_p${player}_${this.nextEntitySeq++}`,
         owner: player,
-        type: t,
+        type: uType,
         hp: spec.maxHp,
         maxHp: spec.maxHp,
         moveRange: spec.moveRange,
+        attackRange: spec.attackRange,
+        isRanged: spec.isRanged,
         radius: spec.radius,
         height: spec.height,
         mass: spec.mass,
         knockbackResist: spec.knockbackResist,
         isAnchor: spec.isAnchor,
-        col: spot.col,
-        row: spot.row,
-        x: pos.x,
+        col: chosenCol,
+        row: chosenRow,
+        x: world.x,
         y: 0,
-        z: pos.z,
+        z: world.z,
         vx: 0,
         vy: 0,
         vz: 0,
-        yaw: defaultYaw,
+        yaw: player === 1 ? Math.PI : 0,
         alive: true,
         flying: false,
         followUpUsed: false,
@@ -504,225 +437,348 @@ class SmashBordersGame {
         unitHitCooldowns: {},
         lungeTimer: 0,
         lungeDirX: 0,
-        lungeDirZ: 1,
-      };
-      this.units.push(u);
+        lungeDirZ: 0,
+      });
     }
   }
 
-  private enterPlacementPhase(player: PlayerId): void {
-    if (player === 1) {
-      this.units = [];
-      this.assembleDualMaps();
-    }
-    this.phase = 'placement';
+  private beginTurnFor(player: PlayerId): void {
     this.activePlayer = player;
-    this.spawnPlayerSquad(player, this.teamDrafts[player]);
-    const myUnits = this.units.filter((u) => u.owner === player && u.alive);
-    this.selectedUnitId = myUnits[0]?.id ?? null;
-    this.smashTarget = null;
-    this.reachableCells = [];
-    this.adjacentEnemies = [];
-    this.scene3d.updateSmashAimVisuals(null);
-    this.syncGridOverlays();
-    this.scene3d.setOverviewMode(player);
-    this.renderUI();
-  }
-
-  /**
-   * State A: Tactics Overview (No mid-match building — pure tactical positioning & target selection!)
-   */
-  private enterTacticsTurn(player: PlayerId): void {
     this.phase = 'tactics';
-    this.activePlayer = player;
-    this.displayCombo = 0;
+    this.turnMovedUnitId = null;
     this.smashTarget = null;
-    this.smashFiredLock = false;
-    this.aimHitsEnemyHq = false;
-
-    this.scene3d.setBuildGhost(null, 0, 0, 0, true);
+    this.displayCombo = 0;
     this.scene3d.updateSmashAimVisuals(null);
-    this.scene3d.setOverviewMode(player);
 
     for (const u of this.units) {
-      u.flying = false;
       u.followUpUsed = false;
+      u.flying = false;
       u.slamBounceBoost = false;
       u.panelCooldowns = {};
       u.facilityTriggerCounts = {};
       u.unitHitCooldowns = {};
-      if (u.alive) {
-        const p = cellToWorld(u.col, u.row);
-        u.x = p.x;
-        u.y = 0;
-        u.z = p.z;
-      }
     }
 
-    const livingAllies = this.units.filter(
-      (u) => u.owner === player && u.alive
-    );
-    if (livingAllies[0]) {
-      this.selectTacticsUnit(livingAllies[0].id);
+    updateFogOfWar(player, this.units, this.facilities);
+    const viewer = this.getViewerPlayer();
+    this.visionCells = computeVisionCells(viewer, this.units);
+
+    if (this.isCpuMatch() && player === 2) {
+      this.selectedUnitId = null;
+      this.reachableCells = [];
+      this.attackableEnemies = [];
+      this.attackableHq = null;
+      this.cpuThinkTimer = 0.65;
+      this.renderUI();
+      return;
+    }
+
+    const firstUnit = this.units.find((u) => u.alive && u.owner === player);
+    if (firstUnit) {
+      this.selectFriendlyUnit(firstUnit.id);
     } else {
-      this.syncGridOverlays();
       this.renderUI();
     }
   }
 
-  private selectTacticsUnit(unitId: string): void {
-    const unit = this.units.find((u) => u.id === unitId && u.alive);
-    if (!unit) return;
-    this.selectedUnitId = unit.id;
-    this.reachableCells = computeReachableCells(
-      unit,
+  // ===========================================================================
+  // State A: 2D Tactical Map Interactions (Blue Circles & Red Circles)
+  // ===========================================================================
+  private selectFriendlyUnit(unitId: string): void {
+    if (this.turnMovedUnitId && this.turnMovedUnitId !== unitId) return;
+    const u = this.units.find(
+      (x) => x.id === unitId && x.alive && x.owner === this.activePlayer
+    );
+    if (!u) return;
+
+    this.selectedUnitId = u.id;
+    const playerVision = computeVisionCells(this.activePlayer, this.units);
+    this.visionCells = computeVisionCells(this.getViewerPlayer(), this.units);
+
+    this.reachableCells = this.turnMovedUnitId
+      ? []
+      : computeReachableCells(u, this.units, this.facilities, playerVision);
+
+    const targets = getAttackableTargets(
+      u,
+      u.col,
+      u.row,
+      u.y,
       this.units,
-      this.facilities
+      this.facilities,
+      playerVision
     );
-    this.setTacticsDestination(unit.col, unit.row, unit.yaw);
-  }
-
-  private setTacticsDestination(
-    col: number,
-    row: number,
-    preferredYaw?: number
-  ): void {
-    const unit = this.units.find((u) => u.id === this.selectedUnitId && u.alive);
-    if (!unit) return;
-
-    this.destCol = col;
-    this.destRow = row;
-    if (preferredYaw !== undefined) {
-      this.destYaw = preferredYaw;
-    }
-
-    this.adjacentEnemies = getAdjacentEnemies(
-      col,
-      row,
-      this.activePlayer,
-      this.units
-    );
-
-    this.syncGridOverlays();
+    this.attackableEnemies = targets.units;
+    this.attackableHq = targets.enemyHq;
     this.renderUI();
   }
 
-  private getEnemyHq(): FacilityState | null {
-    return (
-      this.facilities.find(
-        (f) => f.type === 'hq' && f.owner !== this.activePlayer && f.durability > 0
-      ) ?? null
+  private handle2DMapCellTap(col: number, row: number): void {
+    if (this.phase !== 'tactics') return;
+    if (this.isCpuMatch() && this.activePlayer === 2) return;
+
+    // 1. Tap on an Attackable Enemy Unit (Red Circle!) -> Switch to 3D TPS Smash Screen!
+    const redEnemy = this.attackableEnemies.find(
+      (e) => e.col === col && e.row === row
     );
+    if (redEnemy) {
+      this.enterSmashAimScreen({ kind: 'unit', unitId: redEnemy.id });
+      return;
+    }
+
+    // 2. Tap on Attackable Enemy HQ (Red Circle!) -> Switch to 3D TPS Smash Screen!
+    if (
+      this.attackableHq &&
+      col >= this.attackableHq.col &&
+      col < this.attackableHq.col + this.attackableHq.spanCols &&
+      row >= this.attackableHq.row &&
+      row < this.attackableHq.row + this.attackableHq.spanRows
+    ) {
+      this.enterSmashAimScreen({ kind: 'hq', facilityId: this.attackableHq.id });
+      return;
+    }
+
+    // 3. Tap on another Friendly Unit (before moving) -> Select that unit!
+    const friendlyAt = this.units.find(
+      (u) =>
+        u.alive &&
+        u.owner === this.activePlayer &&
+        u.col === col &&
+        u.row === row
+    );
+    if (friendlyAt && !this.turnMovedUnitId) {
+      this.selectFriendlyUnit(friendlyAt.id);
+      return;
+    }
+
+    // 4. Tap on a Reachable Blue Circle -> Commit Move (including Rooftop Climb) & Reveal Fog!
+    if (!this.turnMovedUnitId && this.selectedUnitId) {
+      const rc = this.reachableCells.find(
+        (c) => c.cost > 0 && c.col === col && c.row === row
+      );
+      if (rc) {
+        const mover = this.units.find((u) => u.id === this.selectedUnitId);
+        if (!mover) return;
+
+        const prevCol = mover.col;
+        const prevRow = mover.row;
+        const pos = cellToWorld(rc.col, rc.row);
+        mover.col = rc.col;
+        mover.row = rc.row;
+        mover.x = pos.x;
+        mover.y = rc.elevation;
+        mover.z = pos.z;
+        if (rc.col !== prevCol || rc.row !== prevRow) {
+          const prevW = cellToWorld(prevCol, prevRow);
+          mover.yaw = Math.atan2(pos.x - prevW.x, pos.z - prevW.z);
+        }
+
+        this.turnMovedUnitId = mover.id;
+        const fogRes = updateFogOfWar(this.activePlayer, this.units, this.facilities);
+        this.visionCells = computeVisionCells(this.getViewerPlayer(), this.units);
+
+        if (fogRes.newlyRevealed > 0) {
+          this.pushSimpleNotice(`敵施設 ${fogRes.newlyRevealed} 件の正体を特定!`);
+        }
+
+        this.selectFriendlyUnit(mover.id);
+      }
+    }
   }
 
-  private canReachAdjacentToEnemyHq(): boolean {
-    const hq = this.getEnemyHq();
-    if (!hq) return false;
-    return this.reachableCells.some((rc) =>
-      isCellAdjacentToFacility(rc.col, rc.row, hq)
-    );
+  private rotateSelectedUnit(deltaRad: number): void {
+    if (this.phase !== 'tactics' || !this.selectedUnitId) return;
+    const u = this.units.find((x) => x.id === this.selectedUnitId);
+    if (!u) return;
+    u.yaw += deltaRad;
+    this.renderUI();
   }
 
-  /**
-   * Transitions from State A -> State B (TPS Smash Screen) targeting either an Enemy Unit or Enemy HQ!
-   */
-  private enterSmashAimState(target: SmashTarget): void {
-    const attacker = this.units.find(
-      (u) => u.id === this.selectedUnitId && u.alive
+  private executeWaitEndTurn(): void {
+    if (this.phase !== 'tactics') return;
+    this.matchStats.turnsPlayed += 1;
+    const nextPlayer: PlayerId = this.activePlayer === 1 ? 2 : 1;
+    if (this.battleMode === 'local') {
+      this.activePlayer = nextPlayer;
+      this.phase = 'handoff';
+      this.renderUI();
+    } else {
+      this.beginTurnFor(nextPlayer);
+    }
+  }
+
+  // ===========================================================================
+  // CPU Turn Execution (Story Mode & Online Mode)
+  // ===========================================================================
+  private executeCpuTurn(): void {
+    const plan = chooseCpuAction(
+      2,
+      this.cpuDifficulty,
+      this.units,
+      this.facilities,
+      this.physics
     );
+    if (!plan) {
+      this.beginTurnFor(1);
+      return;
+    }
+
+    const cpuUnit = this.units.find((u) => u.id === plan.unitId && u.alive);
+    if (!cpuUnit) {
+      this.beginTurnFor(1);
+      return;
+    }
+
+    const pos = cellToWorld(plan.destCol, plan.destRow);
+    cpuUnit.col = plan.destCol;
+    cpuUnit.row = plan.destRow;
+    cpuUnit.x = pos.x;
+    cpuUnit.y = plan.destElev;
+    cpuUnit.z = pos.z;
+    cpuUnit.yaw = plan.facingYaw;
+
+    updateFogOfWar(2, this.units, this.facilities);
+    this.visionCells = computeVisionCells(1, this.units);
+
+    if (!plan.attackTarget) {
+      this.matchStats.turnsPlayed += 1;
+      this.beginTurnFor(1);
+      return;
+    }
+
+    // CPU fires a Smash / Snipe -> transition into 3D Physics View so P1 sees the action!
+    this.selectedUnitId = cpuUnit.id;
+    this.smashTarget = plan.attackTarget;
+    this.turnCtx = {
+      activePlayer: 2,
+      attackerId: cpuUnit.id,
+      combo: 0,
+      turnElapsed: 0,
+      followUpsThisTurn: 0,
+    };
+
+    let initEvents: PhysicsEvent[] = [];
+    const cpuAtk = plan.attackTarget;
+    if (cpuAtk.kind === 'hq') {
+      const hq = this.facilities.find((f) => f.id === cpuAtk.facilityId);
+      if (hq) {
+        initEvents = this.physics.initiateDirectHqSmash(
+          cpuUnit,
+          hq,
+          plan.timing,
+          this.turnCtx
+        );
+      }
+    } else {
+      const targetEnemy = this.units.find(
+        (u) => u.id === cpuAtk.unitId && u.alive
+      );
+      if (targetEnemy) {
+        initEvents = this.physics.initiateSmash(
+          cpuUnit,
+          targetEnemy,
+          plan.aimYaw,
+          plan.timing,
+          this.turnCtx,
+          false
+        );
+      }
+    }
+
+    this.phase = 'physics';
+    this.scene3d.updateSmashAimVisuals(null);
+    this.scene3d.setOverviewMode(1, false);
+    this.handlePhysicsEvents(initEvents);
+    this.renderUI();
+  }
+
+  // ===========================================================================
+  // State B: Fullscreen 3D TPS Smash Screen
+  // ===========================================================================
+  private enterSmashAimScreen(target: SmashTarget): void {
+    const attacker = this.units.find((u) => u.id === this.selectedUnitId && u.alive);
     if (!attacker) return;
 
-    this.phase = 'smash_aim';
     this.smashTarget = target;
+    this.phase = 'smash_aim';
     this.aimOffsetRatio = 0;
-    this.timingPhase = 0;
-    this.timingVal01 = 0.2;
+    this.timingPhase = -Math.PI * 0.35;
+    this.timingVal01 = 0.3;
     this.smashFiredLock = false;
     this.aimHitsEnemyHq = false;
 
-    const destPos = cellToWorld(this.destCol, this.destRow);
-
-    if (target.kind === 'unit') {
-      const enemy = this.units.find((e) => e.id === target.unitId && e.alive);
-      if (!enemy) return;
-      this.destYaw = Math.atan2(enemy.x - destPos.x, enemy.z - destPos.z);
-    } else {
-      const hq = this.facilities.find((f) => f.id === target.facilityId);
-      if (!hq) return;
-      this.destYaw = Math.atan2(hq.x - destPos.x, hq.z - destPos.z);
-    }
-
-    this.syncGridOverlays();
-    this.refreshSmashStateBVisuals();
+    this.scene3d.cameraLocked = true;
+    this.refreshSmashAimVisuals();
     this.renderUI();
   }
 
-  private cancelSmashToTactics(): void {
+  private cancelSmashAimScreen(): void {
     if (this.phase !== 'smash_aim') return;
     this.phase = 'tactics';
     this.smashTarget = null;
-    this.aimHitsEnemyHq = false;
     this.scene3d.updateSmashAimVisuals(null);
-    this.scene3d.setOverviewMode();
-    this.syncGridOverlays();
-    this.renderUI();
+    this.scene3d.cameraLocked = false;
+    if (this.selectedUnitId) {
+      this.selectFriendlyUnit(this.selectedUnitId);
+    } else {
+      this.renderUI();
+    }
   }
 
-  private computeUnitSmashAimAngles(): {
+  private computeCurrentAimAngles(): {
     baseYaw: number;
     fanHalfAngle: number;
     aimYaw: number;
   } | null {
-    if (!this.smashTarget || this.smashTarget.kind !== 'unit') return null;
-    const attacker = this.units.find(
-      (u) => u.id === this.selectedUnitId && u.alive
-    );
-    const enemy = this.units.find(
-      (u) =>
-        this.smashTarget?.kind === 'unit' &&
-        u.id === this.smashTarget.unitId &&
-        u.alive
-    );
-    if (!attacker || !enemy) return null;
+    const attacker = this.units.find((u) => u.id === this.selectedUnitId);
+    const st = this.smashTarget;
+    if (!attacker || !st) return null;
 
-    const destPos = cellToWorld(this.destCol, this.destRow);
-    const baseYaw = Math.atan2(enemy.x - destPos.x, enemy.z - destPos.z);
+    let tx = 0;
+    let tz = 0;
+    if (st.kind === 'unit') {
+      const target = this.units.find((u) => u.id === st.unitId);
+      if (!target) return null;
+      tx = target.x;
+      tz = target.z;
+    } else {
+      const hq = this.facilities.find((f) => f.id === st.facilityId);
+      if (!hq) return null;
+      tx = hq.x;
+      tz = hq.z;
+    }
+
+    const baseYaw = Math.atan2(tx - attacker.x, tz - attacker.z);
     const fanHalfAngle = UNIT_SPECS[attacker.type].smashFanHalfAngle;
-    const aimYaw =
-      baseYaw - clamp(this.aimOffsetRatio, -1, 1) * fanHalfAngle;
-
+    const aimYaw = baseYaw + this.aimOffsetRatio * fanHalfAngle;
     return { baseYaw, fanHalfAngle, aimYaw };
   }
 
-  private refreshSmashStateBVisuals(): void {
-    if (this.phase !== 'smash_aim' || !this.selectedUnitId || !this.smashTarget) {
+  private refreshSmashAimVisuals(): void {
+    const attacker = this.units.find((u) => u.id === this.selectedUnitId);
+    const st = this.smashTarget;
+    const angles = this.computeCurrentAimAngles();
+    if (!attacker || !st || !angles) {
       this.scene3d.updateSmashAimVisuals(null);
       return;
     }
 
-    const attacker = this.units.find(
-      (u) => u.id === this.selectedUnitId && u.alive
-    );
-    if (!attacker) return;
+    const attackerPos = { x: attacker.x, y: attacker.y, z: attacker.z };
 
-    const destPos = cellToWorld(this.destCol, this.destRow);
-
-    if (this.smashTarget.kind === 'hq') {
-      const hq = this.facilities.find(
-        (f) =>
-          this.smashTarget?.kind === 'hq' && f.id === this.smashTarget.facilityId
-      );
+    if (st.kind === 'hq') {
+      const hq = this.facilities.find((f) => f.id === st.facilityId);
       if (!hq) return;
-      const yaw = Math.atan2(hq.x - destPos.x, hq.z - destPos.z);
-      this.destYaw = yaw;
+      attacker.yaw = angles.baseYaw;
+      this.aimHitsEnemyHq = true;
       this.scene3d.setTpsCameraTarget(
-        { x: destPos.x, y: 0, z: destPos.z },
-        { x: hq.x, y: 0, z: hq.z },
-        yaw
+        attackerPos,
+        { x: hq.x, y: 1.5, z: hq.z },
+        angles.baseYaw
       );
       this.scene3d.updateSmashAimVisuals({
+        attackerPos,
         enemyPos: { x: hq.x, y: 0, z: hq.z },
-        baseYaw: yaw,
+        baseYaw: angles.baseYaw,
         fanHalfAngle: 0,
         traj: null,
         directHqMode: true,
@@ -730,27 +786,16 @@ class SmashBordersGame {
       return;
     }
 
-    const enemy = this.units.find(
-      (u) =>
-        this.smashTarget?.kind === 'unit' &&
-        u.id === this.smashTarget.unitId &&
-        u.alive
-    );
-    const angles = this.computeUnitSmashAimAngles();
-    if (!enemy || !angles) return;
-
-    this.destYaw = angles.aimYaw;
-    this.scene3d.setTpsCameraTarget(
-      { x: destPos.x, y: 0, z: destPos.z },
-      { x: enemy.x, y: 0, z: enemy.z },
-      angles.aimYaw
-    );
+    const target = this.units.find((u) => u.id === st.unitId);
+    if (!target) return;
+    attacker.yaw = angles.baseYaw;
 
     const traj = this.physics.predictSmashTrajectory(
       attacker,
-      this.destCol,
-      this.destRow,
-      enemy,
+      attacker.col,
+      attacker.row,
+      attacker.y,
+      target,
       angles.aimYaw,
       this.units,
       this.facilities
@@ -758,13 +803,22 @@ class SmashBordersGame {
 
     const prevHqFlag = this.aimHitsEnemyHq;
     this.aimHitsEnemyHq = traj.hitsEnemyHq;
-    if (prevHqFlag !== this.aimHitsEnemyHq) {
-      const lblEl = document.querySelector('.phase-label');
-      if (lblEl) lblEl.textContent = this.getPhaseTitle();
+    if (prevHqFlag !== this.aimHitsEnemyHq && this.phase === 'smash_aim') {
+      const badge = this.uiRoot.querySelector('.phase-label');
+      if (badge) {
+        badge.textContent = this.aimHitsEnemyHq
+          ? '本丸クラッシュ軌道!'
+          : attacker.isRanged
+          ? '狙撃スマッシュ調整'
+          : '左右スワイプで角度調整';
+      }
     }
 
+    const enemyPos = { x: target.x, y: target.y, z: target.z };
+    this.scene3d.setTpsCameraTarget(attackerPos, enemyPos, angles.aimYaw);
     this.scene3d.updateSmashAimVisuals({
-      enemyPos: { x: enemy.x, y: 0, z: enemy.z },
+      attackerPos,
+      enemyPos,
       baseYaw: angles.baseYaw,
       fanHalfAngle: angles.fanHalfAngle,
       traj,
@@ -772,31 +826,15 @@ class SmashBordersGame {
     });
   }
 
-  private fireSmashWithTiming(): void {
-    if (this.phase !== 'smash_aim' || this.smashFiredLock || !this.smashTarget) {
-      return;
-    }
+  private firePlayerSmash(): void {
+    if (this.phase !== 'smash_aim' || this.smashFiredLock) return;
+    const attacker = this.units.find((u) => u.id === this.selectedUnitId);
+    const st = this.smashTarget;
+    const angles = this.computeCurrentAimAngles();
+    if (!attacker || !st || !angles) return;
+
     this.smashFiredLock = true;
-
-    const attacker = this.units.find(
-      (u) => u.id === this.selectedUnitId && u.alive
-    );
-    if (!attacker) return;
-
     const timing = evaluateTimingGauge(this.timingVal01);
-
-    attacker.col = this.destCol;
-    attacker.row = this.destRow;
-    const pos = cellToWorld(attacker.col, attacker.row);
-    attacker.x = pos.x;
-    attacker.y = 0;
-    attacker.z = pos.z;
-
-    this.phase = 'physics';
-    this.displayCombo = 0;
-    this.postKoDelay = -1;
-    this.matchStats.turnsPlayed += 1;
-    this.matchStats.currentTurnFollowUps = 0;
 
     this.turnCtx = {
       activePlayer: this.activePlayer,
@@ -806,609 +844,336 @@ class SmashBordersGame {
       followUpsThisTurn: 0,
     };
 
-    const targetSnapshot = this.smashTarget;
-    const angles = this.computeUnitSmashAimAngles();
-
-    this.reachableCells = [];
-    this.adjacentEnemies = [];
-    this.smashTarget = null;
-    this.scene3d.cameraLocked = false;
-    this.scene3d.updateSmashAimVisuals(null);
-    this.scene3d.setOverviewMode(this.activePlayer);
-    this.syncGridOverlays();
-
-    if (targetSnapshot.kind === 'hq') {
-      const hq = this.facilities.find((f) => f.id === targetSnapshot.facilityId);
-      if (hq) {
-        const initEvents = this.physics.initiateDirectHqSmash(
-          attacker,
-          hq,
-          timing,
-          this.turnCtx
-        );
-        this.handlePhysicsEvents(initEvents);
-      }
-    } else if (angles) {
-      const enemy = this.units.find(
-        (u) => u.id === targetSnapshot.unitId && u.alive
+    let initEvents: PhysicsEvent[] = [];
+    if (st.kind === 'hq') {
+      const hq = this.facilities.find((f) => f.id === st.facilityId);
+      if (!hq) return;
+      initEvents = this.physics.initiateDirectHqSmash(
+        attacker,
+        hq,
+        timing,
+        this.turnCtx
       );
-      if (enemy) {
-        const initEvents = this.physics.initiateSmash(
-          attacker,
-          enemy,
-          angles.aimYaw,
-          timing,
-          this.turnCtx,
-          false
-        );
-        this.handlePhysicsEvents(initEvents);
-      }
+    } else {
+      const target = this.units.find((u) => u.id === st.unitId);
+      if (!target) return;
+      initEvents = this.physics.initiateSmash(
+        attacker,
+        target,
+        angles.aimYaw,
+        timing,
+        this.turnCtx,
+        false
+      );
     }
 
+    this.phase = 'physics';
+    this.matchStats.currentTurnFollowUps = 0;
+    this.scene3d.updateSmashAimVisuals(null);
+    this.scene3d.cameraLocked = false;
+    this.scene3d.setOverviewMode(this.getViewerPlayer(), false);
+
+    this.handlePhysicsEvents(initEvents);
     this.renderUI();
   }
 
-  private executeWaitTurn(): void {
-    if (this.phase !== 'tactics') return;
-    const attacker = this.units.find(
-      (u) => u.id === this.selectedUnitId && u.alive
-    );
-    if (attacker) {
-      attacker.col = this.destCol;
-      attacker.row = this.destRow;
-      const pos = cellToWorld(attacker.col, attacker.row);
-      attacker.x = pos.x;
-      attacker.y = 0;
-      attacker.z = pos.z;
-      attacker.yaw = this.destYaw;
-    }
-
-    this.matchStats.turnsPlayed += 1;
-    const nextPlayer: PlayerId = this.activePlayer === 1 ? 2 : 1;
-    this.enterTacticsTurn(nextPlayer);
-  }
-
-  private getAttackableEnemiesInMoveRange(): UnitState[] {
-    const out: UnitState[] = [];
-    for (const enemy of this.units) {
-      if (!enemy.alive || enemy.owner === this.activePlayer) continue;
-      const canReachAdj = this.reachableCells.some((rc) => {
-        const dc = Math.abs(rc.col - enemy.col);
-        const dr = Math.abs(rc.row - enemy.row);
-        return dc <= 1 && dr <= 1 && !(dc === 0 && dr === 0);
-      });
-      if (canReachAdj) out.push(enemy);
-    }
-    return out;
-  }
-
-  private syncGridOverlays(): void {
-    const attackableUnits =
-      this.phase === 'tactics' ? this.getAttackableEnemiesInMoveRange() : [];
-    const enemyHq = this.getEnemyHq();
-    const hqAttackable =
-      this.phase === 'tactics' && enemyHq && this.canReachAdjacentToEnemyHq();
-
-    let targetedCells: GridCoord[] = [];
-    if (this.phase === 'smash_aim' && this.smashTarget) {
-      if (this.smashTarget.kind === 'unit') {
-        const targetUid = this.smashTarget.unitId;
-        const t = this.units.find((u) => u.id === targetUid);
-        if (t) targetedCells = [{ col: t.col, row: t.row }];
-      } else {
-        const targetFid = this.smashTarget.facilityId;
-        const f = this.facilities.find((fac) => fac.id === targetFid);
-        if (f) targetedCells = getFacilityCells(f);
-      }
-    }
-
-    this.scene3d.updateGridHighlights(
-      {
-        placementPlayer: this.phase === 'placement' ? this.activePlayer : null,
-        mapEditHalf: this.phase === 'map_edit',
-        reachableCells: this.phase === 'tactics' ? this.reachableCells : [],
-        destCell:
-          this.phase === 'tactics' && this.selectedUnitId
-            ? { col: this.destCol, row: this.destRow }
-            : null,
-        adjacentEnemyCells: attackableUnits.map((e) => ({
-          col: e.col,
-          row: e.row,
-        })),
-        attackableHqCells:
-          hqAttackable && enemyHq ? getFacilityCells(enemyHq) : [],
-        targetedCells,
-      },
-      this.activePlayer
-    );
-  }
-
+  // ===========================================================================
+  // Canvas Swipe Input (State B Angle Adjustment)
+  // ===========================================================================
   private bindCanvasPointers(): void {
     const el = this.canvasWrap;
 
-    el.addEventListener(
-      'wheel',
-      (e) => {
-        e.preventDefault();
-        this.scene3d.zoomBy(e.deltaY * 0.018);
-      },
-      { passive: false }
-    );
-
-    el.addEventListener('pointerdown', (e) => {
+    el.addEventListener('pointerdown', (e: PointerEvent) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      try {
-        el.setPointerCapture(e.pointerId);
-      } catch {
-        // Ignore
-      }
-
-      if (this.activePointers.size === 2) {
-        const pts = Array.from(this.activePointers.values());
-        this.lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-        return;
-      }
-
-      if (this.activePointers.size > 1) return;
       this.pointerStartX = e.clientX;
-      this.pointerMovedDist = 0;
-
       if (this.phase === 'smash_aim') {
         this.swipeStartRatio = this.aimOffsetRatio;
       }
     });
 
-    el.addEventListener('pointermove', (e) => {
+    window.addEventListener('pointermove', (e: PointerEvent) => {
       const prev = this.activePointers.get(e.pointerId);
       if (!prev) return;
-      const dx = e.clientX - prev.x;
-      const dy = e.clientY - prev.y;
-      prev.x = e.clientX;
-      prev.y = e.clientY;
-      this.pointerMovedDist += Math.hypot(dx, dy);
+      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      if (this.activePointers.size === 2) {
-        const pts = Array.from(this.activePointers.values());
-        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-        if (this.lastPinchDist > 0) {
-          this.scene3d.zoomBy((this.lastPinchDist - dist) * 0.06);
-        }
-        this.lastPinchDist = dist;
-        return;
-      }
-
-      if (this.phase === 'smash_aim') {
-        if (this.smashTarget?.kind === 'unit') {
-          const spanPx = Math.max(150, Math.min(window.innerWidth, 480) * 0.42);
-          const totalDx = e.clientX - this.pointerStartX;
-          this.aimOffsetRatio = clamp(
-            this.swipeStartRatio + totalDx / spanPx,
-            -1,
-            1
-          );
-          this.refreshSmashStateBVisuals();
-        }
-        return;
-      }
-
-      if (this.phase === 'map_edit' && this.pointerMovedDist < 8) {
-        const cell = this.scene3d.screenToGridCell(e.clientX, e.clientY);
-        if (cell && cell.row >= 4) {
-          this.editorHoverCol = cell.col;
-          this.editorHoverRow = cell.row;
-          this.syncEditorGhost();
-        }
-      }
-
-      if (this.pointerMovedDist >= 6) {
-        this.scene3d.orbitBy(dx, dy);
+      if (this.phase === 'smash_aim' && this.activePointers.size === 1) {
+        const totalDx = e.clientX - this.pointerStartX;
+        const w = Math.max(260, window.innerWidth * 0.52);
+        this.aimOffsetRatio = clamp(this.swipeStartRatio - totalDx / (w * 0.5), -1, 1);
+        this.refreshSmashAimVisuals();
       }
     });
 
-    const onEnd = (e: PointerEvent) => {
-      if (!this.activePointers.has(e.pointerId)) return;
+    const onUp = (e: PointerEvent) => {
       this.activePointers.delete(e.pointerId);
-
-      if (this.phase === 'smash_aim' && this.activePointers.size === 1) {
-        const rest = Array.from(this.activePointers.values())[0];
-        this.pointerStartX = rest.x;
-        this.swipeStartRatio = this.aimOffsetRatio;
-      }
-
-      if (this.phase !== 'smash_aim' && this.pointerMovedDist < 10) {
-        const cell = this.scene3d.screenToGridCell(e.clientX, e.clientY);
-        if (cell) {
-          this.handleGridTap(cell.col, cell.row);
-        }
-      }
     };
-
-    el.addEventListener('pointerup', onEnd);
-    el.addEventListener('pointercancel', onEnd);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
 
-  private handleGridTap(col: number, row: number): void {
-    if (this.phase === 'map_edit') {
-      this.applyEditorTapAt(col, row);
-      return;
-    }
-
-    if (this.phase === 'placement') {
-      const clickedOwn = this.units.find(
-        (u) =>
-          u.alive &&
-          u.owner === this.activePlayer &&
-          u.col === col &&
-          u.row === row
-      );
-      if (clickedOwn) {
-        this.selectedUnitId = clickedOwn.id;
-        this.renderUI();
-        return;
-      }
-
-      const validRows =
-        this.activePlayer === 1 ? GRID.p1SpawnRows : GRID.p2SpawnRows;
-      if (!validRows.includes(row)) return;
-
-      const occupiedUnit = this.units.some(
-        (u) => u.alive && u.col === col && u.row === row
-      );
-      const occupiedFac = this.facilities.some(
-        (f) =>
-          f.durability > 0 &&
-          getFacilityCells(f).some((fc) => fc.col === col && fc.row === row)
-      );
-      if (occupiedUnit || occupiedFac) return;
-
-      const sel = this.units.find(
-        (u) => u.id === this.selectedUnitId && u.alive
-      );
-      if (sel) {
-        sel.col = col;
-        sel.row = row;
-        const p = cellToWorld(col, row);
-        sel.x = p.x;
-        sel.z = p.z;
-      }
-      return;
-    }
-
-    if (this.phase === 'tactics') {
-      // 1. Tap Enemy HQ (if already adjacent or reachable-adjacent) -> Enter State B targeting HQ!
-      const enemyHq = this.getEnemyHq();
-      if (
-        enemyHq &&
-        getFacilityCells(enemyHq).some((fc) => fc.col === col && fc.row === row)
-      ) {
-        this.tryAttackEnemyHq(enemyHq);
-        return;
-      }
-
-      // 2. Tap an enemy already adjacent to (destCol, destRow) -> Enter State B!
-      const adjEnemy = this.adjacentEnemies.find(
-        (e) => e.col === col && e.row === row
-      );
-      if (adjEnemy) {
-        this.enterSmashAimState({ kind: 'unit', unitId: adjEnemy.id });
-        return;
-      }
-
-      // 3. Tap another friendly unit -> Switch active unit!
-      const tappedAlly = this.units.find(
-        (u) =>
-          u.alive &&
-          u.owner === this.activePlayer &&
-          u.id !== this.selectedUnitId &&
-          u.col === col &&
-          u.row === row
-      );
-      if (tappedAlly) {
-        this.selectTacticsUnit(tappedAlly.id);
-        return;
-      }
-
-      // 4. Tap a reachable move square -> Move unit there in State A!
-      const isReachable = this.reachableCells.some(
-        (rc) => rc.col === col && rc.row === row
-      );
-      if (isReachable) {
-        this.setTacticsDestination(col, row);
-        return;
-      }
-
-      // 5. Tap an attackable enemy within (moveRange + 1) -> Move adjacent & enter State B!
-      const tappedEnemy = this.units.find(
-        (u) =>
-          u.alive &&
-          u.owner !== this.activePlayer &&
-          u.col === col &&
-          u.row === row
-      );
-      if (tappedEnemy) {
-        this.tryMoveAdjacentAndSmashUnit(tappedEnemy);
-      }
-    }
-  }
-
-  private tryMoveAdjacentAndSmashUnit(tappedEnemy: UnitState): void {
-    let bestCell: GridCoord | null = null;
-    let bestCost = Infinity;
-    for (const rc of this.reachableCells) {
-      const dc = Math.abs(rc.col - tappedEnemy.col);
-      const dr = Math.abs(rc.row - tappedEnemy.row);
-      if (dc <= 1 && dr <= 1 && !(dc === 0 && dr === 0)) {
-        const cost =
-          Math.hypot(rc.col - this.destCol, rc.row - this.destRow) +
-          (dc + dr === 2 ? 0.15 : 0);
-        if (cost < bestCost) {
-          bestCost = cost;
-          bestCell = rc;
-        }
-      }
-    }
-    if (bestCell) {
-      this.destCol = bestCell.col;
-      this.destRow = bestCell.row;
-      this.adjacentEnemies = getAdjacentEnemies(
-        bestCell.col,
-        bestCell.row,
-        this.activePlayer,
-        this.units
-      );
-      this.enterSmashAimState({ kind: 'unit', unitId: tappedEnemy.id });
-    }
-  }
-
-  private tryAttackEnemyHq(enemyHq: FacilityState): void {
-    if (isCellAdjacentToFacility(this.destCol, this.destRow, enemyHq)) {
-      this.enterSmashAimState({ kind: 'hq', facilityId: enemyHq.id });
-      return;
-    }
-
-    let bestCell: GridCoord | null = null;
-    let bestCost = Infinity;
-    for (const rc of this.reachableCells) {
-      if (isCellAdjacentToFacility(rc.col, rc.row, enemyHq)) {
-        const cost = Math.hypot(rc.col - this.destCol, rc.row - this.destRow);
-        if (cost < bestCost) {
-          bestCost = cost;
-          bestCell = rc;
-        }
-      }
-    }
-    if (bestCell) {
-      this.destCol = bestCell.col;
-      this.destRow = bestCell.row;
-      this.adjacentEnemies = getAdjacentEnemies(
-        bestCell.col,
-        bestCell.row,
-        this.activePlayer,
-        this.units
-      );
-      this.enterSmashAimState({ kind: 'hq', facilityId: enemyHq.id });
-    }
-  }
-
+  // ===========================================================================
+  // Main Simulation & Render Loop
+  // ===========================================================================
   private tick(dt: number): void {
-    // Always decay visual anim/lunge timers even when physics settles in 1 frame (e.g. Direct HQ Smash)
-    if (this.phase !== 'physics' || this.settleTimer >= 0) {
-      for (const f of this.facilities) {
-        if (f.animTimer > 0) f.animTimer = Math.max(0, f.animTimer - dt);
-      }
-      for (const u of this.units) {
-        if (u.lungeTimer > 0) u.lungeTimer = Math.max(0, u.lungeTimer - dt);
+    for (const f of this.facilities) {
+      if (f.animTimer > 0) f.animTimer = Math.max(0, f.animTimer - dt);
+    }
+    for (const u of this.units) {
+      if (u.lungeTimer > 0) u.lungeTimer = Math.max(0, u.lungeTimer - dt);
+    }
+
+    if (this.phase === 'lobby' && this.activeLobbyTab !== 'map') {
+      this.scene3d.orbitBy(dt * 10, 0);
+    }
+
+    if (this.phase === 'tactics' && this.cpuThinkTimer >= 0) {
+      this.cpuThinkTimer -= dt;
+      if (this.cpuThinkTimer < 0) {
+        this.executeCpuTurn();
       }
     }
 
-    if (this.phase === 'smash_aim' && !this.smashFiredLock) {
-      this.timingPhase += dt * 1.72;
-      const mod = this.timingPhase % 2;
-      this.timingVal01 = mod <= 1 ? mod : 2 - mod;
+    if (this.phase === 'smash_aim') {
+      this.timingPhase += dt * 4.4;
+      this.timingVal01 = Math.pow(Math.sin(this.timingPhase) * 0.5 + 0.5, 0.92);
       this.updateTimingGaugeDOM();
+    } else if (this.phase === 'physics' && this.turnCtx) {
+      this.stepPhysicsPhase(dt);
     }
 
-    if (this.phase === 'physics' && this.turnCtx) {
-      if (this.settleTimer >= 0) {
-        this.settleTimer += dt;
-        const duration = 0.24;
-        const t = Math.min(1, this.settleTimer / duration);
-        const ease = 1 - (1 - t) ** 3;
-        for (const g of this.settleGlides) {
-          g.unit.x = g.fromX + (g.toX - g.fromX) * ease;
-          g.unit.y = g.fromY * (1 - ease);
-          g.unit.z = g.fromZ + (g.toZ - g.fromZ) * ease;
-        }
-        if (t >= 1) {
-          this.settleTimer = -1;
-          this.settleGlides = [];
-          const nextPlayer: PlayerId = this.activePlayer === 1 ? 2 : 1;
-          this.enterTacticsTurn(nextPlayer);
-        }
-      } else if (this.hitStopRemaining > 0) {
-        this.hitStopRemaining = Math.max(0, this.hitStopRemaining - dt);
-      } else {
-        const { events, allSettled } = this.physics.step(
-          dt,
-          this.units,
-          this.facilities,
-          this.turnCtx
-        );
-
-        this.handlePhysicsEvents(events);
-
-        // Check Dual Victory Conditions: HQ Destroyed OR Enemy Annihilated!
-        const p1Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 1);
-        const p2Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 2);
-        const p1HqDead = !p1Hq || p1Hq.durability <= 0;
-        const p2HqDead = !p2Hq || p2Hq.durability <= 0;
-
-        const p1Alive = this.units.some((u) => u.owner === 1 && u.alive);
-        const p2Alive = this.units.some((u) => u.owner === 2 && u.alive);
-
-        if (p1HqDead || p2HqDead || !p1Alive || !p2Alive) {
-          if (this.postKoDelay < 0) {
-            this.postKoDelay = 0.68;
-          } else {
-            this.postKoDelay -= dt;
-            if (this.postKoDelay <= 0) {
-              this.physics.settleFlyingUnitsToGrid(
-                this.units,
-                this.facilities,
-                true
-              );
-              if (p2HqDead) {
-                this.finishMatch(1, 'hq_destroyed');
-              } else if (p1HqDead) {
-                this.finishMatch(2, 'hq_destroyed');
-              } else {
-                this.finishMatch(!p2Alive ? 1 : 2, 'annihilation');
-              }
-            }
-          }
-        } else if (allSettled) {
-          this.settleGlides = this.physics.settleFlyingUnitsToGrid(
-            this.units,
-            this.facilities,
-            false
-          );
-          this.settleTimer = 0;
-        }
-      }
-    }
-
-    const previewDest =
-      (this.phase === 'tactics' || this.phase === 'smash_aim') &&
-      this.selectedUnitId
-        ? {
-            unitId: this.selectedUnitId,
-            col: this.destCol,
-            row: this.destRow,
-            yaw: this.destYaw,
-          }
-        : null;
-
+    const viewer = this.getViewerPlayer();
     const targetedUnitId =
-      this.smashTarget?.kind === 'unit' ? this.smashTarget.unitId : null;
+      this.phase === 'smash_aim' && this.smashTarget?.kind === 'unit'
+        ? this.smashTarget.unitId
+        : null;
 
     this.scene3d.syncAndRender(
       dt,
       this.units,
       this.facilities,
+      viewer,
       this.activePlayer,
+      this.visionCells,
       this.selectedUnitId,
       targetedUnitId,
-      previewDest,
+      null,
       this.phase
     );
-    this.syncOverlayHpTags(previewDest);
+
+    this.updateWorldHpTags();
   }
 
   private updateTimingGaugeDOM(): void {
-    const mask = document.getElementById('timing-gauge-mask');
-    const cursor = document.getElementById('timing-gauge-cursor');
+    const maskEl = document.getElementById('timing-gauge-mask');
+    const cursorEl = document.getElementById('timing-gauge-cursor');
     const pct = clamp(this.timingVal01 * 100, 0, 100);
-    if (mask) mask.style.height = `${100 - pct}%`;
-    if (cursor) cursor.style.bottom = `${pct}%`;
+    if (maskEl) maskEl.style.height = `${100 - pct}%`;
+    if (cursorEl) cursorEl.style.bottom = `${pct}%`;
+  }
+
+  private stepPhysicsPhase(dt: number): void {
+    if (!this.turnCtx) return;
+
+    if (this.settleTimer >= 0) {
+      this.settleTimer += dt;
+      const dur = 0.22;
+      const t = Math.min(1, this.settleTimer / dur);
+      const ease = 1 - (1 - t) * (1 - t);
+      for (const g of this.settleGlides) {
+        g.unit.x = g.fromX + (g.toX - g.fromX) * ease;
+        g.unit.y = g.fromY + (g.toY - g.fromY) * ease;
+        g.unit.z = g.fromZ + (g.toZ - g.fromZ) * ease;
+      }
+      if (t >= 1) {
+        this.settleTimer = -1;
+        this.settleGlides = [];
+        this.finishPhysicsTurn();
+      }
+      return;
+    }
+
+    if (this.hitStopRemaining > 0) {
+      this.hitStopRemaining = Math.max(0, this.hitStopRemaining - dt);
+      return;
+    }
+
+    const { events, allSettled } = this.physics.step(
+      dt,
+      this.units,
+      this.facilities,
+      this.turnCtx
+    );
+    this.handlePhysicsEvents(events);
+
+    const check = this.checkVictoryState();
+    if (check) {
+      if (this.postKoDelay < 0) {
+        this.postKoDelay = 0.88;
+      } else {
+        this.postKoDelay -= dt;
+        if (this.postKoDelay <= 0) {
+          this.physics.settleFlyingUnitsToGrid(this.units, this.facilities, true);
+          this.onBattleOver(check.winner, check.reason);
+          return;
+        }
+      }
+      return;
+    }
+
+    // Ensure at least 0.68s of 3D impact showcase even on direct HQ hits or 1-hit KOs!
+    if (allSettled && this.turnCtx.turnElapsed >= 0.68) {
+      this.settleGlides = this.physics.settleFlyingUnitsToGrid(
+        this.units,
+        this.facilities,
+        false
+      );
+      if (this.settleGlides.length === 0) {
+        this.finishPhysicsTurn();
+      } else {
+        this.settleTimer = 0;
+      }
+    }
+  }
+
+  private checkVictoryState(): { winner: PlayerId; reason: VictoryReason } | null {
+    const p1Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 1);
+    const p2Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 2);
+
+    if (p2Hq && p2Hq.durability <= 0) {
+      return { winner: 1, reason: 'hq_destroyed' };
+    }
+    if (p1Hq && p1Hq.durability <= 0) {
+      return { winner: 2, reason: 'hq_destroyed' };
+    }
+
+    const p1Alive = this.units.filter((u) => u.owner === 1 && u.alive).length;
+    const p2Alive = this.units.filter((u) => u.owner === 2 && u.alive).length;
+    if (p2Alive === 0) return { winner: 1, reason: 'annihilation' };
+    if (p1Alive === 0) return { winner: 2, reason: 'annihilation' };
+
+    return null;
   }
 
   private handlePhysicsEvents(events: PhysicsEvent[]): void {
-    if (!this.turnCtx || events.length === 0) return;
+    if (events.length === 0) return;
 
     let comboChanged = false;
-    let hqChanged = false;
-
     for (const ev of events) {
       this.scene3d.spawnEventVfx(ev);
-
       if (ev.hitStopSec && ev.hitStopSec > this.hitStopRemaining) {
         this.hitStopRemaining = ev.hitStopSec;
       }
-
       if (ev.combo && ev.combo > this.displayCombo) {
         this.displayCombo = ev.combo;
         comboChanged = true;
+        if (this.activePlayer === 1 && ev.combo > this.matchStats.maxCombo) {
+          this.matchStats.maxCombo = ev.combo;
+        }
       }
-
-      if (ev.combo && ev.combo > this.matchStats.maxCombo) {
-        this.matchStats.maxCombo = ev.combo;
+      if (this.activePlayer === 1) {
+        if (ev.kind === 'hq_crash' || ev.kind === 'hq_destroy') {
+          this.matchStats.hqCrashHits += 1;
+        }
+        if (ev.kind === 'ko') {
+          if (ev.aerialKo) this.matchStats.aerialKos += 1;
+          if (ev.spikeKo) this.matchStats.spikeKos += 1;
+        }
       }
-
-      if (ev.kind === 'hq_crash') {
-        this.matchStats.hqCrashHits += 1;
-        hqChanged = true;
-      }
-      if (ev.kind === 'hq_direct_smash' || ev.kind === 'hq_destroy') {
-        hqChanged = true;
-      }
-
-      if (ev.kind === 'ko') {
-        if (ev.aerialKo) this.matchStats.aerialKos += 1;
-        if (ev.spikeKo) this.matchStats.spikeKos += 1;
-      }
-
-      if (ev.damage || ev.label) {
+      if (ev.label || ev.damage !== undefined) {
         this.spawnPopup(ev);
       }
     }
 
-    this.matchStats.currentTurnFollowUps = this.turnCtx.followUpsThisTurn;
-    if (
-      this.turnCtx.followUpsThisTurn > this.matchStats.totalFollowUpsInBestTurn
-    ) {
-      this.matchStats.totalFollowUpsInBestTurn = this.turnCtx.followUpsThisTurn;
+    if (this.turnCtx && this.activePlayer === 1) {
+      this.matchStats.currentTurnFollowUps = this.turnCtx.followUpsThisTurn;
+      if (this.turnCtx.followUpsThisTurn > this.matchStats.totalFollowUpsInBestTurn) {
+        this.matchStats.totalFollowUpsInBestTurn = this.turnCtx.followUpsThisTurn;
+      }
     }
 
-    const unlocked = evaluateAchievements(this.matchStats);
-    if (unlocked.length > 0) {
-      this.pushAchievementToasts(unlocked);
-    }
+    const unlocked = evaluateAchievements(this.matchStats, { matchFinished: false });
+    if (unlocked.length > 0) this.pushAchievementToasts(unlocked);
 
     if (comboChanged) this.updateComboBannerDOM();
-    if (hqChanged) this.updateHqMiniHudDOM();
   }
 
-  private finishMatch(winner: PlayerId, reason: VictoryReason): void {
+  private finishPhysicsTurn(): void {
+    this.matchStats.turnsPlayed += 1;
+    updateFogOfWar(1, this.units, this.facilities);
+    updateFogOfWar(2, this.units, this.facilities);
+
+    const check = this.checkVictoryState();
+    if (check) {
+      this.onBattleOver(check.winner, check.reason);
+      return;
+    }
+
+    const nextPlayer: PlayerId = this.activePlayer === 1 ? 2 : 1;
+    if (this.battleMode === 'local') {
+      this.activePlayer = nextPlayer;
+      this.phase = 'handoff';
+      this.renderUI();
+    } else {
+      this.beginTurnFor(nextPlayer);
+    }
+  }
+
+  private onBattleOver(winner: PlayerId, reason: VictoryReason): void {
     this.winner = winner;
     this.victoryReason = reason;
     this.phase = 'game_over';
-    this.turnCtx = null;
+    this.postKoDelay = -1;
 
-    const winnerUnitsAlive = this.units.filter(
+    // Reveal full board on game over
+    for (const f of this.facilities) {
+      f.revealedBy[1] = true;
+      f.revealedBy[2] = true;
+    }
+
+    const playerWon = this.battleMode === 'local' ? true : winner === 1;
+    if (this.battleMode === 'story' && winner === 1) {
+      recordStageClear(this.currentStoryStage.id);
+    }
+    if (this.battleMode === 'online_rank') {
+      const delta = winner === 1 ? 28 : -12;
+      updateTrophies(delta);
+      this.lastTrophyDelta = delta;
+    }
+
+    const winnerAlive = this.units.filter(
       (u) => u.owner === winner && u.alive
     ).length;
     const unlocked = evaluateAchievements(this.matchStats, {
       matchFinished: true,
-      flawlessWinner: winnerUnitsAlive === 3,
+      playerWon,
+      flawlessWinner: playerWon && winnerAlive === 3,
     });
-    if (unlocked.length > 0) {
-      this.pushAchievementToasts(unlocked);
-    }
+    if (unlocked.length > 0) this.pushAchievementToasts(unlocked);
+
     this.renderUI();
   }
 
+  // ===========================================================================
+  // Popups & Fog-Aware 3D HP Bars
+  // ===========================================================================
   private spawnPopup(ev: PhysicsEvent): void {
-    const scr = this.scene3d.projectToScreen(ev.position);
-    if (!scr.visible) return;
+    const screen = this.scene3d.projectToScreen(ev.position);
+    if (!screen.visible) return;
 
     const div = document.createElement('div');
     div.className = 'popup-item';
-    div.style.left = `${scr.x}px`;
-    div.style.top = `${scr.y}px`;
+    div.style.left = `${screen.x}px`;
+    div.style.top = `${screen.y}px`;
     div.style.color = ev.color ?? '#ffffff';
 
-    const labelHtml = ev.label
-      ? `<span class="pop-label">${ev.label}${
-          ev.combo && ev.combo >= 2 ? ` ${ev.combo}HIT` : ''
-        }</span>`
-      : '';
-    const dmgHtml = ev.damage
-      ? `<span class="pop-dmg">-${ev.damage}</span>`
-      : '';
-
+    const labelHtml = ev.label ? `<span class="pop-label">${ev.label}</span>` : '';
+    const dmgHtml =
+      ev.damage !== undefined ? `<span class="pop-dmg">-${ev.damage}</span>` : '';
     div.innerHTML = `${labelHtml}${dmgHtml}`;
+
     this.popupLayer.appendChild(div);
-    setTimeout(() => div.remove(), 880);
+    window.setTimeout(() => div.remove(), 880);
   }
 
   private clearOverlayTags(): void {
@@ -1418,76 +1183,62 @@ class SmashBordersGame {
     this.hqTagEls.clear();
   }
 
-  private syncOverlayHpTags(
-    previewDest: { unitId: string; col: number; row: number } | null
-  ): void {
-    const showOverlays = this.phase !== 'setup' && this.phase !== 'map_edit';
+  private updateWorldHpTags(): void {
+    const show3DTags = this.phase === 'smash_aim' || this.phase === 'physics';
+    const viewer = this.getViewerPlayer();
 
-    // 1. Unit HP Bars
+    if (!show3DTags) {
+      for (const item of this.hpTagEls.values()) item.root.style.display = 'none';
+      for (const item of this.hqTagEls.values()) item.root.style.display = 'none';
+      return;
+    }
+
+    const targetedUnitId =
+      this.phase === 'smash_aim' && this.smashTarget?.kind === 'unit'
+        ? this.smashTarget.unitId
+        : null;
+
     const liveUnitIds = new Set<string>();
-    const attackableIds = new Set<string>(
-      this.phase === 'tactics'
-        ? this.getAttackableEnemiesInMoveRange().map((e) => e.id)
-        : []
-    );
-
     for (const u of this.units) {
       if (!u.alive) continue;
       liveUnitIds.add(u.id);
+
       let tag = this.hpTagEls.get(u.id);
       if (!tag) {
         const root = document.createElement('div');
         root.className = `unit-hp-tag p${u.owner}`;
-        const bar = document.createElement('div');
-        bar.className = 'unit-hp-bar';
-        const fill = document.createElement('div');
-        fill.className = 'unit-hp-fill';
-        bar.appendChild(fill);
-        root.appendChild(bar);
-        const unitId = u.id;
-        root.addEventListener('click', () => {
-          const target = this.units.find((x) => x.id === unitId && x.alive);
-          if (target && this.phase === 'tactics') {
-            this.handleGridTap(target.col, target.row);
-          }
-        });
+        root.innerHTML = `<div class="unit-hp-bar"><div class="unit-hp-fill"></div></div>`;
+        const fill = root.querySelector('.unit-hp-fill') as HTMLElement;
         this.popupLayer.appendChild(root);
         tag = { root, fill };
         this.hpTagEls.set(u.id, tag);
       }
 
-      const tappable = attackableIds.has(u.id);
-      tag.root.classList.toggle('tappable', tappable);
-      if (tappable) {
-        tag.root.setAttribute('role', 'button');
-        tag.root.setAttribute('aria-label', `攻撃: ${UNIT_SPECS[u.type].name}`);
-      } else {
-        tag.root.removeAttribute('role');
-        tag.root.removeAttribute('aria-label');
-      }
+      const visibleToViewer =
+        u.owner === viewer ||
+        u.flying ||
+        u.id === targetedUnitId ||
+        this.visionCells.has(`${u.col},${u.row}`);
 
-      let px = u.x;
-      let py = u.y;
-      let pz = u.z;
-      if (previewDest && previewDest.unitId === u.id) {
-        const pos = cellToWorld(previewDest.col, previewDest.row);
-        px = pos.x;
-        py = 0;
-        pz = pos.z;
-      }
-
-      const scr = this.scene3d.projectToScreen({
-        x: px,
-        y: py + u.height + 0.46,
-        z: pz,
-      });
-      if (scr.visible && showOverlays) {
-        tag.root.style.display = 'flex';
-        tag.root.style.left = `${scr.x}px`;
-        tag.root.style.top = `${scr.y}px`;
-        tag.fill.style.width = `${clamp((u.hp / u.maxHp) * 100, 0, 100)}%`;
-      } else {
+      if (!visibleToViewer) {
         tag.root.style.display = 'none';
+        continue;
+      }
+
+      const proj = this.scene3d.projectToScreen({
+        x: u.x,
+        y: u.y + u.height + 0.55,
+        z: u.z,
+      });
+
+      if (!proj.visible) {
+        tag.root.style.display = 'none';
+      } else {
+        tag.root.style.display = 'flex';
+        tag.root.style.left = `${proj.x}px`;
+        tag.root.style.top = `${proj.y}px`;
+        const pct = Math.max(0, Math.min(100, (u.hp / u.maxHp) * 100));
+        tag.fill.style.width = `${pct}%`;
       }
     }
 
@@ -1498,75 +1249,47 @@ class SmashBordersGame {
       }
     }
 
-    // 2. HQ Core HP Gauges
     const liveHqIds = new Set<string>();
-    const enemyHqAttackable =
-      this.phase === 'tactics' && this.canReachAdjacentToEnemyHq();
-
     for (const f of this.facilities) {
       if (f.type !== 'hq' || f.durability <= 0) continue;
       liveHqIds.add(f.id);
+
       let htag = this.hqTagEls.get(f.id);
       if (!htag) {
         const root = document.createElement('div');
         root.className = `hq-hp-tag p${f.owner}`;
-        const lbl = document.createElement('span');
-        lbl.className = 'hq-hp-lbl';
-        const bar = document.createElement('div');
-        bar.className = 'hq-hp-bar';
-        const fill = document.createElement('div');
-        fill.className = 'hq-hp-fill';
-        bar.appendChild(fill);
-        root.appendChild(lbl);
-        root.appendChild(bar);
-
-        const facId = f.id;
-        root.addEventListener('click', () => {
-          const targetHq = this.facilities.find(
-            (x) => x.id === facId && x.durability > 0
-          );
-          if (
-            targetHq &&
-            this.phase === 'tactics' &&
-            targetHq.owner !== this.activePlayer
-          ) {
-            this.tryAttackEnemyHq(targetHq);
-          }
-        });
+        root.innerHTML = `
+          <span class="hq-hp-lbl"></span>
+          <div class="hq-hp-bar"><div class="hq-hp-fill"></div></div>
+        `;
+        const fill = root.querySelector('.hq-hp-fill') as HTMLElement;
+        const lbl = root.querySelector('.hq-hp-lbl') as HTMLElement;
         this.popupLayer.appendChild(root);
         htag = { root, fill, lbl };
         this.hqTagEls.set(f.id, htag);
       }
 
-      const isEnemyHq = f.owner !== this.activePlayer;
-      const tappable = Boolean(isEnemyHq && enemyHqAttackable);
-      htag.root.classList.toggle('tappable', tappable);
-      if (tappable) {
-        htag.root.setAttribute('role', 'button');
-        htag.root.setAttribute('aria-label', `攻撃: 敵本丸`);
-      } else {
-        htag.root.removeAttribute('role');
-        htag.root.removeAttribute('aria-label');
+      const isRevealed = f.owner === viewer || f.revealedBy[viewer];
+      if (!isRevealed) {
+        htag.root.style.display = 'none';
+        continue;
       }
 
-      htag.lbl.textContent = `P${f.owner}本丸 ${f.durability}`;
-      htag.fill.style.width = `${clamp(
-        (f.durability / f.maxDurability) * 100,
-        0,
-        100
-      )}%`;
-
-      const scr = this.scene3d.projectToScreen({
+      const proj = this.scene3d.projectToScreen({
         x: f.x,
         y: f.height + 0.65,
         z: f.z,
       });
-      if (scr.visible && showOverlays) {
-        htag.root.style.display = 'flex';
-        htag.root.style.left = `${scr.x}px`;
-        htag.root.style.top = `${scr.y}px`;
-      } else {
+
+      if (!proj.visible) {
         htag.root.style.display = 'none';
+      } else {
+        htag.root.style.display = 'flex';
+        htag.root.style.left = `${proj.x}px`;
+        htag.root.style.top = `${proj.y}px`;
+        htag.lbl.textContent = `P${f.owner} 本丸 ${f.durability}`;
+        const pct = clamp((f.durability / f.maxDurability) * 100, 0, 100);
+        htag.fill.style.width = `${pct}%`;
       }
     }
 
@@ -1578,438 +1301,1164 @@ class SmashBordersGame {
     }
   }
 
-  private pushAchievementToasts(list: AchievementDef[]): void {
-    for (const a of list) this.toasts.push(a);
+  private pushAchievementToasts(defs: AchievementDef[]): void {
+    this.toasts.push(...defs);
     this.renderToastStack();
+    window.setTimeout(() => {
+      this.toasts.splice(0, defs.length);
+      this.renderToastStack();
+    }, 2800);
+  }
+
+  private pushSimpleNotice(msg: string): void {
+    this.statusNotice = msg;
+    window.setTimeout(() => {
+      if (this.statusNotice === msg) {
+        this.statusNotice = '';
+        if (this.phase === 'tactics' || this.phase === 'lobby') {
+          this.renderUI();
+        }
+      }
+    }, 2200);
   }
 
   private renderToastStack(): void {
-    let stack = document.getElementById('toast-stack');
+    let stack = this.uiRoot.querySelector('.toast-stack') as HTMLElement | null;
     if (!stack) {
       stack = document.createElement('div');
-      stack.id = 'toast-stack';
       stack.className = 'toast-stack';
-      document.getElementById('app')!.appendChild(stack);
+      this.uiRoot.appendChild(stack);
     }
-    while (this.toasts.length > 0) {
-      const a = this.toasts.shift()!;
-      const item = document.createElement('div');
-      item.className = 'ach-toast';
-      item.innerHTML = `${ICONS.trophy}<span>実績解除: ${a.title}</span>`;
-      stack.appendChild(item);
-      setTimeout(() => item.remove(), 2900);
-    }
-  }
-
-  private getPhaseTitle(): string {
-    switch (this.phase) {
-      case 'setup':
-        return 'マップ＆編成';
-      case 'map_edit': {
-        const cost = computeHalfMapCost(this.editingPreset);
-        return `マップ編集 (${cost}/${MAP_BUDGET_MAX})`;
-      }
-      case 'placement':
-        return '初期配置';
-      case 'tactics':
-        return '移動・攻撃';
-      case 'smash_aim':
-        if (this.smashTarget?.kind === 'hq') return '本丸へ直接スマッシュ!';
-        return this.aimHitsEnemyHq
-          ? '本丸激突ルート!'
-          : '左右スワイプで方向調整';
-      case 'physics':
-        return 'チェイン中';
-      case 'game_over':
-        return '決着';
-    }
+    stack.innerHTML = this.toasts
+      .map(
+        (a) =>
+          `<div class="ach-toast">${ICONS.trophy}<span>実績解除: ${a.title}</span></div>`
+      )
+      .join('');
   }
 
   private updateComboBannerDOM(): void {
-    const banner = document.getElementById('combo-banner');
+    const banner = this.uiRoot.querySelector('.combo-banner');
     if (!banner) return;
-    if (this.displayCombo >= 1) {
+    if (this.displayCombo >= 2) {
       banner.classList.add('active');
-      const mult = getComboMultiplier(this.displayCombo).toFixed(2);
-      banner.innerHTML = `
-        <span class="combo-num">${this.displayCombo}</span>
-        <span class="combo-word">COMBO</span>
-        <span class="combo-mult">x${mult}</span>
-      `;
+      const numEl = banner.querySelector('.combo-num');
+      const multEl = banner.querySelector('.combo-mult');
+      if (numEl) numEl.textContent = String(this.displayCombo);
+      if (multEl) {
+        multEl.textContent = `x${getComboMultiplier(this.displayCombo).toFixed(2)}`;
+      }
     } else {
       banner.classList.remove('active');
     }
   }
 
-  private getHqMiniSummaryHtml(): string {
-    if (
-      this.phase === 'setup' ||
-      this.phase === 'map_edit' ||
-      this.phase === 'game_over'
-    ) {
-      return '';
-    }
-    const p1Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 1);
-    const p2Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 2);
-    return `
-      <div class="hq-mini-hud" id="hq-mini-hud">
-        <span style="color:var(--p1)">P1本丸 ${p1Hq?.durability ?? 0}</span>
-        <span style="color:var(--text-sub)">/</span>
-        <span style="color:var(--p2)">P2本丸 ${p2Hq?.durability ?? 0}</span>
-      </div>
-    `;
-  }
-
-  private updateHqMiniHudDOM(): void {
-    const el = document.getElementById('hq-mini-hud');
-    if (!el) return;
-    const p1Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 1);
-    const p2Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 2);
-    el.innerHTML = `
-      <span style="color:var(--p1)">P1本丸 ${p1Hq?.durability ?? 0}</span>
-      <span style="color:var(--text-sub)">/</span>
-      <span style="color:var(--p2)">P2本丸 ${p2Hq?.durability ?? 0}</span>
-    `;
-  }
-
+  // ===========================================================================
+  // UI Rendering: Lobby (5 Bottom Tabs), 2D Tactical Map, 3D Smash, Result
+  // ===========================================================================
   private renderUI(): void {
-    const pCol = TEAM_COLORS[this.activePlayer];
-    const mult = getComboMultiplier(this.displayCombo).toFixed(2);
-
-    const topLeftHtml = `
-      <div class="float-top-left">
-        <div class="turn-badge">
-          <span class="turn-pill p${this.activePlayer}">${pCol.label}</span>
-          <span class="phase-label">${this.getPhaseTitle()}</span>
-        </div>
-        ${this.getHqMiniSummaryHtml()}
-        <div id="combo-banner" class="combo-banner ${
-          this.displayCombo >= 1 ? 'active' : ''
-        }">
-          <span class="combo-num">${this.displayCombo}</span>
-          <span class="combo-word">COMBO</span>
-          <span class="combo-mult">x${mult}</span>
-        </div>
-      </div>
-    `;
-
-    let topRightHtml = '';
-    if (this.phase === 'smash_aim') {
-      topRightHtml = `
-        <div class="float-top-right">
-          <button class="cancel-smash-btn" id="btn-cancel-smash">
-            ${ICONS.close}<span>キャンセル</span>
-          </button>
-        </div>
-      `;
-    } else if (this.phase === 'map_edit') {
-      const check = validateHalfMap(this.editingPreset);
-      topRightHtml = `
-        <div class="float-top-right">
-          <button class="icon-btn" id="btn-cancel-map" title="破棄して戻る">${ICONS.close}</button>
-          <button class="float-btn primary" id="btn-save-map" ${
-            check.valid ? '' : 'disabled'
-          }>
-            ${ICONS.check}<span>保存</span>
-          </button>
-        </div>
-      `;
-    } else {
-      topRightHtml = `
-        <div class="float-top-right">
-          <button class="icon-btn" id="btn-achievements" title="実績一覧">${ICONS.trophy}</button>
-          <button class="icon-btn" id="btn-cam-reset" title="視点リセット">${ICONS.cameraReset}</button>
-          <button class="icon-btn" id="btn-match-reset" title="試合リセット">${ICONS.resetMatch}</button>
-        </div>
-      `;
+    if (this.phase === 'lobby') {
+      this.renderLobbyUI();
+      this.renderToastStack();
+      return;
     }
 
-    let stateOverlayHtml = '';
-
-    if (this.phase === 'map_edit') {
-      const check = validateHalfMap(this.editingPreset);
-      const hint = check.valid
-        ? '手前4×8エリアをタップして本丸・施設を配置（同種タップで回転）'
-        : check.reason ?? '';
-
-      const tools: { id: MapEditTool; label: string }[] = [
-        { id: 'hq', label: '本丸' },
-        ...EDITABLE_FACILITY_LIST.map((t) => ({
-          id: t as MapEditTool,
-          label: `コスト${FACILITY_SPECS[t].cost}`,
-        })),
-        { id: 'erase', label: '消去' },
-      ];
-
-      stateOverlayHtml = `
-        <div class="float-bottom-cluster">
-          <div class="float-hint-pill">${hint}</div>
-          <div class="tactics-bar">
-            <div class="chip-group" style="flex-wrap:wrap;justify-content:center;">
-              ${tools
-                .map((tl) => {
-                  const icon =
-                    tl.id === 'erase'
-                      ? ICONS.erase
-                      : getFacilitySvg(tl.id as FacilityType);
-                  return `
-                    <button class="hand-pill ${
-                      this.editorTool === tl.id ? 'selected' : ''
-                    }" data-edit-tool="${tl.id}">
-                      ${icon}
-                      <span>${tl.label}</span>
-                    </button>
-                  `;
-                })
-                .join('')}
-              <button class="icon-btn" id="btn-rot-right" title="90°回転">${ICONS.rotateRight}</button>
-            </div>
-          </div>
-        </div>
-      `;
-    } else if (this.phase === 'placement') {
-      const myUnits = this.units.filter(
-        (u) => u.owner === this.activePlayer && u.alive
-      );
-      stateOverlayHtml = `
-        <div class="float-bottom-cluster">
-          <div class="float-hint-pill">自陣の空きマスをタップで初期配置調整</div>
-          <div class="tactics-bar">
-            <div class="chip-group">
-              ${myUnits
-                .map((u) => {
-                  const spec = UNIT_SPECS[u.type];
-                  return `
-                    <button class="unit-pill p${this.activePlayer} ${
-                    u.id === this.selectedUnitId ? 'selected' : ''
-                  }" data-unit-id="${u.id}" style="color:${pCol.hex}">
-                      ${getUnitSvg(u.type)}
-                      <span class="up-lbl">${spec.name}</span>
-                    </button>
-                  `;
-                })
-                .join('')}
-            </div>
-            <div class="chip-group">
-              <button class="icon-btn" id="btn-rot-left" title="左回転">${ICONS.rotateLeft}</button>
-              <button class="float-btn primary p${this.activePlayer}" id="btn-confirm-place">
-                ${ICONS.check}<span>配置決定</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      `;
-    } else if (this.phase === 'tactics') {
-      const myUnits = this.units.filter(
-        (u) => u.owner === this.activePlayer && u.alive
-      );
-      const selUnit = myUnits.find((u) => u.id === this.selectedUnitId);
-      const hasTargets =
-        this.getAttackableEnemiesInMoveRange().length > 0 ||
-        this.canReachAdjacentToEnemyHq();
-
-      const hint = hasTargets
-        ? '赤枠の敵または敵本丸をタップでスマッシュ画面へ'
-        : '青マスへ移動して待機（タンクを味方後方に置くと吹飛を受け止める）';
-
-      stateOverlayHtml = `
-        <div class="float-bottom-cluster">
-          <div class="float-hint-pill">${hint}</div>
-          <div class="tactics-bar">
-            <div class="chip-group">
-              ${myUnits
-                .map((u) => {
-                  const spec = UNIT_SPECS[u.type];
-                  return `
-                    <button class="unit-pill p${this.activePlayer} ${
-                    u.id === this.selectedUnitId ? 'selected' : ''
-                  }" data-unit-id="${u.id}" style="color:${pCol.hex}">
-                      ${getUnitSvg(u.type)}
-                      <span class="up-lbl">${spec.name} ${spec.moveRange}</span>
-                    </button>
-                  `;
-                })
-                .join('')}
-            </div>
-            <div class="chip-group">
-              ${
-                selUnit?.type === 'sniper'
-                  ? `<button class="icon-btn" id="btn-rot-right" title="射線回転">${ICONS.rotateRight}</button>`
-                  : ''
-              }
-              <button class="float-btn" id="btn-wait-turn">
-                ${ICONS.wait}<span>待機</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      `;
-    } else if (this.phase === 'smash_aim') {
-      const pct = clamp(this.timingVal01 * 100, 0, 100);
-      stateOverlayHtml = `
-        <div class="smash-right-hud">
-          <div class="gauge-row">
-            <div class="gauge-labels">
-              <span class="gl-perfect">PERFECT</span>
-              <span class="gl-great">GREAT</span>
-              <span class="gl-good">GOOD</span>
-              <span class="gl-bad">BAD</span>
-            </div>
-            <div class="timing-gauge-track" id="smash-timing-gauge">
-              <div class="tg-zone tg-perfect"></div>
-              <div class="tg-zone tg-great"></div>
-              <div class="tg-zone tg-good"></div>
-              <div class="tg-zone tg-bad"></div>
-              <div class="timing-gauge-mask" id="timing-gauge-mask" style="height:${
-                100 - pct
-              }%"></div>
-              <div class="timing-gauge-cursor" id="timing-gauge-cursor" style="bottom:${pct}%"></div>
-            </div>
-          </div>
-          <button class="smash-round-btn" id="btn-smash-fire">
-            ${ICONS.smash}
-            <span>SMASH!</span>
-          </button>
-        </div>
-      `;
+    if (this.phase === 'handoff') {
+      this.renderHandoffUI();
+      this.renderToastStack();
+      return;
     }
 
-    let modalHtml = '';
-    if (this.showAchievementsModal) {
-      modalHtml = this.renderAchievementsModalHtml();
-    } else if (this.phase === 'setup') {
-      modalHtml = this.renderSetupModalHtml();
-    } else if (this.phase === 'game_over' && this.winner) {
-      modalHtml = this.renderGameOverModalHtml();
+    if (this.phase === 'tactics') {
+      this.renderTactics2DMapUI();
+      this.renderToastStack();
+      return;
     }
 
-    this.uiRoot.innerHTML = `${topLeftHtml}${topRightHtml}${stateOverlayHtml}${modalHtml}`;
-    this.bindUIEvents();
+    this.render3DBattleOverlayUI();
+    this.renderToastStack();
   }
 
-  private renderSetupModalHtml(): string {
-    const p = this.activePlayer;
-    const col = TEAM_COLORS[p];
-    const draft = this.teamDrafts[p];
-    const selMap = this.selectedMapIdx[p];
-    const focusSpec = UNIT_SPECS[this.focusedRosterType];
+  // ---------------------------------------------------------------------------
+  // 1. Pre-Battle Clash Royale-Style Home Lobby (5 Bottom Tabs)
+  // ---------------------------------------------------------------------------
+  private renderLobbyUI(): void {
+    const save = loadSaveData();
+    const activeMap = this.savedMaps[this.playerMapIdx];
 
-    return `
-      <div class="modal-backdrop">
-        <div class="modal-card">
-          <div class="modal-header">
-            <div style="display:flex;align-items:center;gap:8px;">
-              <span class="turn-pill p${p}">${col.label}</span>
-              <span class="modal-title">自陣マップ＆チーム選択</span>
+    let tabBodyHtml = '';
+    if (this.activeLobbyTab === 'story') {
+      tabBodyHtml = `
+        <div class="lobby-panel">
+          <div class="deck-summary-strip">
+            <div class="dss-units">
+              ${this.playerSquad
+                .map(
+                  (ut) =>
+                    `<div class="dss-unit-icon" title="${UNIT_SPECS[ut].name}">${getUnitSvg(ut)}</div>`
+                )
+                .join('')}
+            </div>
+            <div class="dss-map">${activeMap.name}</div>
+          </div>
+
+          <div class="stage-list">
+            ${STORY_STAGES.map((st) => {
+              const cleared = save.clearedStages.includes(st.id);
+              const stars = Array.from({ length: st.difficulty })
+                .map(() => ICONS.starFill)
+                .join('');
+              return `
+                <div class="stage-card ${cleared ? 'cleared' : ''}">
+                  <div class="stage-left">
+                    <div class="stage-head-row">
+                      <span class="stage-title">${st.title}</span>
+                      ${cleared ? `<span class="stage-clear-tag">CLEAR</span>` : ''}
+                    </div>
+                    <div class="stage-sub">${st.subtitle}</div>
+                    <div class="stage-meta-row">
+                      <span class="stars-row">${stars}</span>
+                      <span class="enemy-mini-icons">
+                        ${st.enemySquad.map((eu) => getUnitSvg(eu)).join('')}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    class="battle-go-btn"
+                    data-act="start-story"
+                    data-stage="${st.id}"
+                    aria-label="${st.title}に出撃"
+                  >
+                    出撃
+                  </button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    } else if (this.activeLobbyTab === 'map') {
+      const cost = computeHalfMapCost(this.editingPreset);
+      const val = validateHalfMap(this.editingPreset);
+
+      const facOverlays: string[] = [];
+      const pushOverlay = (
+        type: FacilityType,
+        lc: number,
+        lr: number,
+        lyaw: number
+      ) => {
+        const spec = FACILITY_SPECS[type];
+        const leftPct = (lc / 8) * 100;
+        const topPct = (lr / 4) * 100;
+        const wPct = (spec.spanCols / 8) * 100;
+        const hPct = (spec.spanRows / 4) * 100;
+        const deg = Math.round(((Math.PI - lyaw) * 180) / Math.PI);
+        const rotStyle =
+          type === 'bumper' || type === 'accel'
+            ? `transform: rotate(${deg}deg);`
+            : '';
+        facOverlays.push(`
+          <div class="hm-fac-overlay" style="left:${leftPct}%;top:${topPct}%;width:${wPct}%;height:${hPct}%;">
+            <div class="hm-fac-box ${type === 'hq' ? 'hq' : ''} ${spec.climbable ? 'climbable' : ''}">
+              <div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;${rotStyle}">
+                ${getFacilitySvg(type)}
+              </div>
             </div>
           </div>
+        `);
+      };
 
-          <div class="sec-head">
-            <span>自陣マップ (4×8ベース)</span>
-            <button class="float-btn" id="btn-open-map-edit" style="height:32px;padding:0 10px;font-size:11px;">
-              ${ICONS.editMap}<span>マップ編集</span>
-            </button>
-          </div>
-          <div class="map-select-grid">
+      pushOverlay('hq', this.editingPreset.hqLocalCol, this.editingPreset.hqLocalRow, Math.PI);
+      for (const it of this.editingPreset.items) {
+        pushOverlay(it.type, it.localCol, it.localRow, it.localYaw);
+      }
+
+      const gridCells: string[] = [];
+      for (let lr = 0; lr < 4; lr++) {
+        for (let lc = 0; lc < 8; lc++) {
+          gridCells.push(`
+            <button
+              class="hm-cell ${lr === 0 ? 'front-row' : ''}"
+              data-act="hm-cell"
+              data-lc="${lc}"
+              data-lr="${lr}"
+              aria-label="陣地マス ${lc},${lr}"
+            ></button>
+          `);
+        }
+      }
+
+      tabBodyHtml = `
+        <div class="lobby-panel">
+          <div class="slot-tabs-row">
             ${this.savedMaps
-              .map((m, idx) => {
-                const cost = computeHalfMapCost(m);
-                return `
-                  <button class="map-slot-btn p${p} ${
-                  selMap === idx ? 'selected' : ''
-                }" data-map-idx="${idx}">
-                    <span>${m.name}</span>
-                    <span style="font-size:10px;color:var(--text-sub);">${cost}/${MAP_BUDGET_MAX}</span>
+              .map(
+                (m, idx) => `
+                  <button
+                    class="slot-tab-btn ${idx === this.playerMapIdx ? 'active' : ''}"
+                    data-act="select-map-slot"
+                    data-idx="${idx}"
+                  >
+                    ${m.name.slice(0, 6)}
                   </button>
-                `;
-              })
+                `
+              )
               .join('')}
           </div>
 
-          <div class="sec-head"><span>出撃ユニット (3体選択)</span></div>
-          <div class="squad-slots">
-            ${[0, 1, 2]
-              .map((slotIdx) => {
-                const t = draft[slotIdx];
-                if (!t) {
-                  return `<div class="squad-slot" data-slot-idx="${slotIdx}">SLOT ${
-                    slotIdx + 1
-                  }</div>`;
-                }
-                return `
-                  <button class="squad-slot filled" data-slot-idx="${slotIdx}" style="color:${col.hex}">
-                    ${getUnitSvg(t)}
-                    <span>${UNIT_SPECS[t].name}</span>
+          <div class="editor-status-bar">
+            <span>コスト <strong style="color:${cost > MAP_BUDGET_MAX ? '#f87171' : '#38bdf8'}">${cost} / ${MAP_BUDGET_MAX}</strong></span>
+            <span style="color:${val.valid ? '#34d399' : '#f87171'}">${
+              this.editorError || (val.valid ? '自動保存済・出撃可' : val.reason)
+            }</span>
+          </div>
+
+          <div class="half-map-board">
+            ${facOverlays.join('')}
+            <div class="half-map-cells">
+              ${gridCells.join('')}
+            </div>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-size:11px;color:var(--text-sub);font-weight:700;">大型ビル・高台ビルは屋上に登頂可能</span>
+            <button class="float-btn" style="height:36px;padding:0 11px;" data-act="editor-rotate">
+              ${ICONS.rotateRight}<span>向き回転</span>
+            </button>
+          </div>
+
+          <div class="editor-palette">
+            <button class="tool-card-btn ${this.editorTool === 'hq' ? 'selected' : ''}" data-act="editor-tool" data-tool="hq">
+              ${getFacilitySvg('hq')}<span>本丸移動</span>
+            </button>
+            ${EDITABLE_FACILITY_LIST.map((ft) => {
+              const sp = FACILITY_SPECS[ft];
+              return `
+                <button class="tool-card-btn ${this.editorTool === ft ? 'selected' : ''}" data-act="editor-tool" data-tool="${ft}">
+                  ${getFacilitySvg(ft)}<span>${sp.name.slice(0, 4)}(${sp.cost})</span>
+                </button>
+              `;
+            }).join('')}
+            <button class="tool-card-btn ${this.editorTool === 'erase' ? 'selected' : ''}" data-act="editor-tool" data-tool="erase">
+              ${ICONS.erase}<span>削除</span>
+            </button>
+          </div>
+        </div>
+      `;
+    } else if (this.activeLobbyTab === 'chara') {
+      const uSpec = UNIT_SPECS[this.inspectedUnitType];
+      tabBodyHtml = `
+        <div class="lobby-panel">
+          <div class="deck-slots-row">
+            ${this.playerSquad
+              .map(
+                (ut, sIdx) => `
+                  <button
+                    class="deck-slot-card ${sIdx === this.activeDeckSlotIdx ? 'active' : ''}"
+                    data-act="select-deck-slot"
+                    data-slot="${sIdx}"
+                    aria-label="編成枠${sIdx + 1} ${UNIT_SPECS[ut].name}"
+                  >
+                    <span class="deck-slot-idx">SLOT ${sIdx + 1}</span>
+                    ${getUnitSvg(ut)}
+                    <span class="deck-slot-name">${UNIT_SPECS[ut].name}</span>
                   </button>
-                `;
-              })
+                `
+              )
               .join('')}
           </div>
 
           <div class="roster-grid">
-            ${UNIT_TYPE_LIST.map((t) => {
-              const spec = UNIT_SPECS[t];
+            ${UNIT_TYPE_LIST.map((ut) => {
+              const sp = UNIT_SPECS[ut];
               return `
-                <button class="roster-btn" data-add-type="${t}" style="color:${
-                col.hex
-              };${
-                this.focusedRosterType === t
-                  ? `border-color:${col.hex};background:rgba(255,255,255,0.06);`
-                  : ''
-              }">
-                  ${getUnitSvg(t)}
-                  <span class="roster-name">${spec.name}</span>
-                  <span class="roster-role">${spec.roleLabel}</span>
+                <button
+                  class="roster-btn ${this.inspectedUnitType === ut ? 'selected' : ''}"
+                  data-act="assign-chara"
+                  data-unit="${ut}"
+                  aria-label="${sp.name}を編成"
+                >
+                  <div style="color:var(--p1);display:flex;">${getUnitSvg(ut)}</div>
+                  <div class="roster-name">${sp.name}</div>
+                  <div class="roster-role">${sp.roleLabel}</div>
                 </button>
               `;
             }).join('')}
           </div>
 
-          <div class="float-hint-pill" style="align-self:center;">
-            ${focusSpec.name} — HP ${focusSpec.maxHp} / ${focusSpec.roleLabel}
+          <div class="unit-Inspect-card">
+            <div class="uic-head">
+              <span class="uic-name">${uSpec.name}</span>
+              <span class="uic-role">${uSpec.roleLabel}</span>
+            </div>
+            <p class="uic-desc">${uSpec.detailDesc}</p>
+            <div class="stat-row">
+              <div class="stat-box">
+                <div class="stat-val">${uSpec.maxHp}</div>
+                <div class="stat-lbl">HP</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-val">${uSpec.moveRange}</div>
+                <div class="stat-lbl">移動・視界</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-val">${uSpec.isRanged ? `${uSpec.attackRange}(高台+1)` : '近接1'}</div>
+                <div class="stat-lbl">攻撃射程</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (this.activeLobbyTab === 'online') {
+      const myCode = encodeDefenseCode(
+        this.playerSquad,
+        this.savedMaps[this.playerMapIdx]
+      );
+      tabBodyHtml = `
+        <div class="lobby-panel">
+          <div class="online-card">
+            <div class="online-rank-banner">
+              <div>
+                <div class="orb-title">ランクマッチ対戦</div>
+                <div class="orb-sub">勝利 +28 / 敗北 -12 トロフィー</div>
+              </div>
+              <div class="trophy-chip">${ICONS.trophy}<span>${save.trophies}</span></div>
+            </div>
+            <button
+              class="battle-go-btn"
+              style="width:100%;height:46px;"
+              data-act="start-online-rank"
+              ${this.isMatchmaking ? 'disabled' : ''}
+            >
+              ${this.isMatchmaking ? '対戦相手を検索中...' : 'ランク戦マッチング開始'}
+            </button>
           </div>
 
-          <button class="float-btn primary p${p}" id="btn-confirm-setup" ${
-      draft.length === 3 ? '' : 'disabled'
-    }>
-            ${ICONS.check}<span>${p === 1 ? 'P2準備へ進む' : 'マップを並べて配置へ'}</span>
+          <div class="online-card">
+            <div>
+              <div class="orb-title">防衛コード共有対戦</div>
+              <div class="orb-sub">自分のマップ＆編成をコード化してフレンドと対戦</div>
+            </div>
+            <div class="code-box-row">
+              <input name="my-defense-code" class="code-input" type="text" readonly value="${myCode}" aria-label="自分の防衛コード" />
+              <button class="float-btn" style="height:40px;" data-act="copy-code" data-code="${myCode}">
+                ${ICONS.copy}<span>コピー</span>
+              </button>
+            </div>
+            <div class="code-box-row">
+              <input
+                id="friend-code-input"
+                name="friend-defense-code"
+                class="code-input"
+                type="text"
+                placeholder="相手の防衛コード (SB3-...)"
+                value="${this.friendCodeInput}"
+                aria-label="相手の防衛コード入力"
+              />
+              <button class="float-btn primary" style="height:40px;" data-act="start-online-code">
+                <span>挑戦</span>
+              </button>
+            </div>
+            ${
+              this.statusNotice
+                ? `<div style="font-size:11px;font-weight:800;color:#38bdf8;">${this.statusNotice}</div>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    } else {
+      // Local 1v1 Pass & Play Tab
+      const p = this.localEditPlayer;
+      const curSquad = this.localSquads[p];
+      const curMapIdx = this.localMaps[p];
+
+      tabBodyHtml = `
+        <div class="lobby-panel">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <button
+              class="slot-tab-btn ${p === 1 ? 'active' : ''}"
+              style="height:40px;"
+              data-act="local-switch-p"
+              data-p="1"
+            >
+              P1 編成設定
+            </button>
+            <button
+              class="slot-tab-btn ${p === 2 ? 'active' : ''}"
+              style="height:40px;${p === 2 ? 'border-color:var(--p2);background:rgba(67,20,7,0.9);' : ''}"
+              data-act="local-switch-p"
+              data-p="2"
+            >
+              P2 編成設定
+            </button>
+          </div>
+
+          <div class="slot-tabs-row">
+            ${this.savedMaps
+              .map(
+                (m, idx) => `
+                  <button
+                    class="slot-tab-btn ${idx === curMapIdx ? 'active' : ''}"
+                    data-act="local-map"
+                    data-idx="${idx}"
+                  >
+                    ${m.name.slice(0, 6)}
+                  </button>
+                `
+              )
+              .join('')}
+          </div>
+
+          <div class="deck-slots-row">
+            ${curSquad
+              .map(
+                (ut, sIdx) => `
+                  <button
+                    class="deck-slot-card ${sIdx === this.localSlotIdx ? 'active' : ''}"
+                    style="color:${p === 1 ? 'var(--p1)' : 'var(--p2)'}"
+                    data-act="local-slot"
+                    data-slot="${sIdx}"
+                  >
+                    <span class="deck-slot-idx">P${p} SLOT ${sIdx + 1}</span>
+                    ${getUnitSvg(ut)}
+                    <span class="deck-slot-name">${UNIT_SPECS[ut].name}</span>
+                  </button>
+                `
+              )
+              .join('')}
+          </div>
+
+          <div class="roster-grid">
+            ${UNIT_TYPE_LIST.map((ut) => {
+              const sp = UNIT_SPECS[ut];
+              return `
+                <button class="roster-btn" data-act="local-unit" data-unit="${ut}">
+                  <div style="color:${p === 1 ? 'var(--p1)' : 'var(--p2)'};display:flex;">${getUnitSvg(ut)}</div>
+                  <div class="roster-name">${sp.name}</div>
+                  <div class="roster-role">${sp.roleLabel}</div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+
+          <button
+            class="battle-go-btn"
+            style="width:100%;height:48px;"
+            data-act="start-local-match"
+          >
+            ローカル1vs1 対戦開始
+          </button>
+        </div>
+      `;
+    }
+
+    const achModalHtml = this.showAchievementsModal
+      ? this.buildAchievementsModalHtml()
+      : '';
+
+    this.uiRoot.innerHTML = `
+      <div class="lobby-shell">
+        <div class="lobby-topbar">
+          <div class="brand-group">
+            <div class="brand-mark"></div>
+            <span class="brand-title">SMASH BORDERS</span>
+          </div>
+          <div class="top-right-stats">
+            <div class="trophy-chip">${ICONS.trophy}<span>${save.trophies}</span></div>
+            <button class="icon-btn" data-act="open-ach" aria-label="実績一覧">${ICONS.check}</button>
+          </div>
+        </div>
+
+        <div class="lobby-body">
+          ${tabBodyHtml}
+        </div>
+
+        <nav class="bottom-tab-bar" aria-label="メインメニュー">
+          <button class="nav-tab-btn ${this.activeLobbyTab === 'map' ? 'active' : ''}" data-act="tab" data-tab="map">
+            ${ICONS.tabMap}<span>マップ</span>
+          </button>
+          <button class="nav-tab-btn ${this.activeLobbyTab === 'chara' ? 'active' : ''}" data-act="tab" data-tab="chara">
+            ${ICONS.tabChara}<span>キャラ</span>
+          </button>
+          <button class="nav-tab-btn ${this.activeLobbyTab === 'story' ? 'active' : ''}" data-act="tab" data-tab="story">
+            ${ICONS.tabStory}<span>ストーリー</span>
+          </button>
+          <button class="nav-tab-btn ${this.activeLobbyTab === 'online' ? 'active' : ''}" data-act="tab" data-tab="online">
+            ${ICONS.tabOnline}<span>オンライン</span>
+          </button>
+          <button class="nav-tab-btn ${this.activeLobbyTab === 'local' ? 'active' : ''}" data-act="tab" data-tab="local">
+            ${ICONS.tabLocal}<span>ローカル</span>
+          </button>
+        </nav>
+      </div>
+      ${achModalHtml}
+    `;
+
+    this.bindLobbyEvents();
+  }
+
+  private bindLobbyEvents(): void {
+    this.uiRoot.querySelectorAll<HTMLElement>('[data-act]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const act = el.dataset.act;
+        if (act === 'tab') {
+          const nextTab = el.dataset.tab as LobbyTab;
+          this.activeLobbyTab = nextTab;
+          this.editorError = '';
+          this.editingPreset = structuredClone(this.savedMaps[this.playerMapIdx]);
+          this.refreshLobby3DBackdrop();
+          this.renderUI();
+        } else if (act === 'open-ach') {
+          this.showAchievementsModal = true;
+          this.renderUI();
+        } else if (act === 'close-ach') {
+          this.showAchievementsModal = false;
+          this.renderUI();
+        } else if (act === 'start-story') {
+          const st =
+            STORY_STAGES.find((s) => s.id === el.dataset.stage) ?? STORY_STAGES[0];
+          this.startBattle({
+            mode: 'story',
+            p1Squad: [...this.playerSquad],
+            p1Map: this.savedMaps[this.playerMapIdx],
+            p2Squad: [...st.enemySquad],
+            p2Map: st.enemyMap,
+            cpuDifficulty: st.difficulty,
+            rivalLabel: `STAGE ${st.stageNum}`,
+            stage: st,
+          });
+        } else if (act === 'select-map-slot') {
+          this.playerMapIdx = Number(el.dataset.idx);
+          savePlayerConfig(this.playerMapIdx, this.playerSquad);
+          this.editingPreset = structuredClone(this.savedMaps[this.playerMapIdx]);
+          this.editorError = '';
+          this.refreshLobby3DBackdrop();
+          this.renderUI();
+        } else if (act === 'editor-tool') {
+          this.editorTool = el.dataset.tool as MapEditTool;
+          this.renderUI();
+        } else if (act === 'editor-rotate') {
+          this.editorYaw += Math.PI / 2;
+          this.renderUI();
+        } else if (act === 'hm-cell') {
+          const lc = Number(el.dataset.lc);
+          const lr = Number(el.dataset.lr);
+          this.applyHalfMapEdit(lc, lr);
+        } else if (act === 'select-deck-slot') {
+          this.activeDeckSlotIdx = Number(el.dataset.slot);
+          this.inspectedUnitType = this.playerSquad[this.activeDeckSlotIdx];
+          this.renderUI();
+        } else if (act === 'assign-chara') {
+          const ut = el.dataset.unit as UnitType;
+          this.inspectedUnitType = ut;
+          this.playerSquad[this.activeDeckSlotIdx] = ut;
+          this.activeDeckSlotIdx = (this.activeDeckSlotIdx + 1) % 3;
+          savePlayerConfig(this.playerMapIdx, this.playerSquad);
+          this.renderUI();
+        } else if (act === 'start-online-rank') {
+          if (this.isMatchmaking) return;
+          this.isMatchmaking = true;
+          this.renderUI();
+          const save = loadSaveData();
+          window.setTimeout(() => {
+            if (this.phase !== 'lobby') return;
+            this.isMatchmaking = false;
+            const rival = generateRankedOpponent(save.trophies);
+            this.startBattle({
+              mode: 'online_rank',
+              p1Squad: [...this.playerSquad],
+              p1Map: this.savedMaps[this.playerMapIdx],
+              p2Squad: rival.squad,
+              p2Map: rival.map,
+              cpuDifficulty: rival.difficulty,
+              rivalLabel: rival.rivalName,
+            });
+          }, 700);
+        } else if (act === 'copy-code') {
+          const code = el.dataset.code ?? '';
+          this.friendCodeInput = code;
+          if (navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(code).catch(() => {});
+          }
+          this.pushSimpleNotice('防衛コードをコピーしました');
+          this.renderUI();
+        } else if (act === 'start-online-code') {
+          const inputEl = document.getElementById(
+            'friend-code-input'
+          ) as HTMLInputElement | null;
+          const raw = inputEl ? inputEl.value : this.friendCodeInput;
+          this.friendCodeInput = raw;
+          const decoded = decodeDefenseCode(raw);
+          if (!decoded) {
+            this.pushSimpleNotice('有効な防衛コードを入力してください');
+            this.renderUI();
+            return;
+          }
+          this.startBattle({
+            mode: 'online_code',
+            p1Squad: [...this.playerSquad],
+            p1Map: this.savedMaps[this.playerMapIdx],
+            p2Squad: decoded.squad,
+            p2Map: decoded.map,
+            cpuDifficulty: 4,
+            rivalLabel: 'CODE RIVAL',
+          });
+        } else if (act === 'local-switch-p') {
+          this.localEditPlayer = Number(el.dataset.p) as PlayerId;
+          this.localSlotIdx = 0;
+          this.renderUI();
+        } else if (act === 'local-map') {
+          this.localMaps[this.localEditPlayer] = Number(el.dataset.idx);
+          this.renderUI();
+        } else if (act === 'local-slot') {
+          this.localSlotIdx = Number(el.dataset.slot);
+          this.renderUI();
+        } else if (act === 'local-unit') {
+          const ut = el.dataset.unit as UnitType;
+          this.localSquads[this.localEditPlayer][this.localSlotIdx] = ut;
+          this.localSlotIdx = (this.localSlotIdx + 1) % 3;
+          this.renderUI();
+        } else if (act === 'start-local-match') {
+          this.startBattle({
+            mode: 'local',
+            p1Squad: [...this.localSquads[1]],
+            p1Map: this.savedMaps[this.localMaps[1]],
+            p2Squad: [...this.localSquads[2]],
+            p2Map: this.savedMaps[this.localMaps[2]],
+            rivalLabel: 'P2',
+          });
+        }
+      });
+    });
+
+    const inputEl = document.getElementById(
+      'friend-code-input'
+    ) as HTMLInputElement | null;
+    if (inputEl) {
+      inputEl.addEventListener('input', () => {
+        this.friendCodeInput = inputEl.value;
+      });
+    }
+  }
+
+  private applyHalfMapEdit(lc: number, lr: number): void {
+    this.editorError = '';
+    const candidate = structuredClone(this.editingPreset);
+
+    if (this.editorTool === 'erase') {
+      const idx = candidate.items.findIndex((it) => {
+        const sp = FACILITY_SPECS[it.type];
+        return (
+          lc >= it.localCol &&
+          lc < it.localCol + sp.spanCols &&
+          lr >= it.localRow &&
+          lr < it.localRow + sp.spanRows
+        );
+      });
+      if (idx >= 0) {
+        candidate.items.splice(idx, 1);
+      }
+    } else if (this.editorTool === 'hq') {
+      const hqC = clamp(lc, 0, 6);
+      const hqR = clamp(lr, 1, 2);
+      candidate.items = candidate.items.filter((it) => {
+        const sp = FACILITY_SPECS[it.type];
+        const overlapC = it.localCol < hqC + 2 && it.localCol + sp.spanCols > hqC;
+        const overlapR = it.localRow < hqR + 2 && it.localRow + sp.spanRows > hqR;
+        return !(overlapC && overlapR);
+      });
+      candidate.hqLocalCol = hqC;
+      candidate.hqLocalRow = hqR;
+    } else {
+      const spec = FACILITY_SPECS[this.editorTool];
+      const placeC = clamp(lc, 0, 8 - spec.spanCols);
+      const placeR = clamp(lr, 0, 4 - spec.spanRows);
+
+      // Tap existing same-cell facility to rotate it!
+      const existingSame = candidate.items.find(
+        (it) =>
+          it.type === this.editorTool &&
+          it.localCol === placeC &&
+          it.localRow === placeR
+      );
+      if (existingSame) {
+        existingSame.localYaw += Math.PI / 2;
+      } else {
+        // Remove overlapping non-HQ items first
+        candidate.items = candidate.items.filter((it) => {
+          const sp = FACILITY_SPECS[it.type];
+          const ovC =
+            it.localCol < placeC + spec.spanCols &&
+            it.localCol + sp.spanCols > placeC;
+          const ovR =
+            it.localRow < placeR + spec.spanRows &&
+            it.localRow + sp.spanRows > placeR;
+          return !(ovC && ovR);
+        });
+        candidate.items.push({
+          type: this.editorTool,
+          localCol: placeC,
+          localRow: placeR,
+          localYaw: this.editorYaw,
+        });
+      }
+    }
+
+    const check = validateHalfMap(candidate);
+    if (!check.valid) {
+      this.editorError = check.reason ?? '配置できません';
+      this.renderUI();
+      return;
+    }
+
+    this.editingPreset = candidate;
+    this.savedMaps[this.playerMapIdx] = structuredClone(candidate);
+    saveHalfMaps(this.savedMaps);
+    this.refreshLobby3DBackdrop();
+    this.renderUI();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Local Pass & Play Turn Handoff Curtain (Protects Fog of War!)
+  // ---------------------------------------------------------------------------
+  private renderHandoffUI(): void {
+    const p = this.activePlayer;
+    this.uiRoot.innerHTML = `
+      <div class="modal-backdrop handoff-backdrop">
+        <div class="modal-card" style="text-align:center;align-items:center;">
+          <div class="turn-pill p${p}" style="font-size:14px;padding:4px 14px;">PLAYER ${p}</div>
+          <div class="modal-title" style="font-size:20px;">P${p} のターン</div>
+          <p style="font-size:12px;color:var(--text-sub);">
+            戦場の霧を保護するため画面を伏せています。端末を P${p} に渡して開始してください。
+          </p>
+          <button class="battle-go-btn" style="width:100%;height:48px;" id="btn-handoff-ready">
+            マップ画面を開く
           </button>
         </div>
       </div>
     `;
+    document
+      .getElementById('btn-handoff-ready')
+      ?.addEventListener('click', () => this.beginTurnFor(this.activePlayer));
   }
 
-  private renderGameOverModalHtml(): string {
-    const w = this.winner!;
-    const col = TEAM_COLORS[w];
-    const save = loadSaveData();
-    const reasonText =
-      this.victoryReason === 'hq_destroyed' ? '敵本丸コア撃破！' : '敵部隊殲滅！';
+  // ---------------------------------------------------------------------------
+  // 3. State A: 2D Tactical Map View (8x8 Icon Map + Blue/Red Circles + Fog)
+  // ---------------------------------------------------------------------------
+  private renderTactics2DMapUI(): void {
+    const viewer = this.getViewerPlayer();
+    const flip = viewer === 2; // P2 in Local mode sees own base at bottom too!
 
+    const toDisplayCoord = (col: number, row: number) => ({
+      dc: flip ? 7 - col : col,
+      dr: flip ? 7 - row : row,
+    });
+
+    const p1Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 1);
+    const p2Hq = this.facilities.find((f) => f.type === 'hq' && f.owner === 2);
+
+    // Build 2D Facility Overlays (Own + Revealed Enemy + [?] Unrevealed Enemy!)
+    const facHtmlList: string[] = [];
+    for (const f of this.facilities) {
+      if (f.durability <= 0 && f.type !== 'hq') continue;
+      const isKnown = f.owner === viewer || f.revealedBy[viewer];
+
+      const topLeftCol = flip ? 8 - (f.col + f.spanCols) : f.col;
+      const topLeftRow = flip ? 8 - (f.row + f.spanRows) : f.row;
+      const leftPct = (topLeftCol / 8) * 100;
+      const topPct = (topLeftRow / 8) * 100;
+      const wPct = (f.spanCols / 8) * 100;
+      const hPct = (f.spanRows / 8) * 100;
+
+      if (!isKnown) {
+        facHtmlList.push(`
+          <div class="map2d-fac" style="left:${leftPct}%;top:${topPct}%;width:${wPct}%;height:${hPct}%;">
+            <div class="map2d-fac-inner unknown">
+              ${getUnknownFacilitySvg(f.spanCols === 2)}
+            </div>
+          </div>
+        `);
+      } else {
+        const viewYaw = flip ? f.yaw + Math.PI : f.yaw;
+        const deg = Math.round(((Math.PI - viewYaw) * 180) / Math.PI);
+        const rotStyle =
+          f.type === 'bumper' || f.type === 'accel'
+            ? `transform: rotate(${deg}deg);`
+            : '';
+        const hqHpBar =
+          f.type === 'hq'
+            ? `<div class="map2d-hq-hp"><div class="map2d-hq-hp-fill" style="width:${clamp((f.durability / f.maxDurability) * 100, 0, 100)}%"></div></div>`
+            : '';
+        facHtmlList.push(`
+          <div class="map2d-fac" style="left:${leftPct}%;top:${topPct}%;width:${wPct}%;height:${hPct}%;">
+            <div class="map2d-fac-inner ${f.type === 'hq' ? `hq p${f.owner}` : ''} ${f.climbable ? 'climbable' : ''}">
+              <div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;${rotStyle}">
+                ${getFacilitySvg(f.type)}
+              </div>
+              ${hqHpBar}
+            </div>
+          </div>
+        `);
+      }
+    }
+
+    // Build 2D Unit Icons (Friendly + Visible Enemy Only!)
+    const unitHtmlList: string[] = [];
+    for (const u of this.units) {
+      if (!u.alive) continue;
+      if (!isEnemyUnitVisible(u, viewer, this.visionCells)) continue;
+
+      const { dc, dr } = toDisplayCoord(u.col, u.row);
+      const hpPct = clamp((u.hp / u.maxHp) * 100, 0, 100);
+      const isSelected = u.id === this.selectedUnitId;
+      const onRoof = u.y > 1.0;
+      const viewUnitYaw = flip ? u.yaw + Math.PI : u.yaw;
+      const unitDeg = Math.round(((Math.PI - viewUnitYaw) * 180) / Math.PI);
+
+      unitHtmlList.push(`
+        <div
+          class="map2d-unit p${u.owner} ${isSelected ? 'selected' : ''}"
+          style="left:${dc * 12.5}%;top:${dr * 12.5}%;"
+        >
+          <div class="map2d-unit-badge">
+            <div class="map2d-unit-dir" style="transform: rotate(${unitDeg}deg);"></div>
+            ${getUnitSvg(u.type)}
+            ${onRoof ? `<span class="map2d-elev-tag">屋上</span>` : ''}
+          </div>
+          <div class="map2d-unit-hp">
+            <div class="map2d-unit-hp-fill" style="width:${hpPct}%"></div>
+          </div>
+        </div>
+      `);
+    }
+
+    // Build 64 Interactive Grid Buttons with Blue Move Circles & Red Attack Circles!
+    const reachMap = new Map<string, ReachableCell>();
+    for (const rc of this.reachableCells) {
+      if (rc.cost > 0) reachMap.set(`${rc.col},${rc.row}`, rc);
+    }
+
+    const redTargetKeys = new Set<string>();
+    for (const e of this.attackableEnemies) {
+      redTargetKeys.add(`${e.col},${e.row}`);
+    }
+    if (this.attackableHq) {
+      for (const hc of getFacilityCells(this.attackableHq)) {
+        redTargetKeys.add(`${hc.col},${hc.row}`);
+      }
+    }
+
+    const cellBtns: string[] = [];
+    for (let dr = 0; dr < 8; dr++) {
+      for (let dc = 0; dc < 8; dc++) {
+        const col = flip ? 7 - dc : dc;
+        const row = flip ? 7 - dr : dr;
+        const key = `${col},${row}`;
+        const inVision = this.visionCells.has(key);
+        const blue = reachMap.get(key);
+        const isRed = redTargetKeys.has(key);
+
+        let markerHtml = '';
+        let labelDesc = `マップマス ${col},${row}`;
+        if (isRed) {
+          markerHtml = `<div class="map-red-circle"></div>`;
+          labelDesc = `攻撃対象マス ${col},${row} (赤丸)`;
+        } else if (blue) {
+          markerHtml = `<div class="map-blue-circle ${blue.isClimb ? 'climb' : ''}">${
+            blue.isClimb ? ICONS.climb : ''
+          }</div>`;
+          labelDesc = blue.isClimb
+            ? `屋上へ登頂移動 ${col},${row} (青丸)`
+            : `移動可能マス ${col},${row} (青丸)`;
+        }
+
+        cellBtns.push(`
+          <button
+            class="map2d-cell-btn ${(col + row) % 2 === 0 ? 'even' : ''} ${inVision ? '' : 'fogged'}"
+            data-map-col="${col}"
+            data-map-row="${row}"
+            aria-label="${labelDesc}"
+          >
+            ${markerHtml}
+          </button>
+        `);
+      }
+    }
+
+    const isCpuThinking = this.isCpuMatch() && this.activePlayer === 2;
+    const friendlyUnits = this.units.filter(
+      (u) => u.alive && u.owner === this.activePlayer
+    );
+
+    const hintMsg = this.statusNotice
+      ? this.statusNotice
+      : isCpuThinking
+      ? `${this.rivalLabel} 思考中...`
+      : redTargetKeys.size > 0
+      ? '赤丸タップで3Dスマッシュ画面へ! / 青丸で移動'
+      : this.turnMovedUnitId
+      ? '移動完了 — 向きを整えて待機でターン終了'
+      : '青丸で移動・屋上登頂(移動+1) / 視界内の敵・本丸に赤丸表示';
+
+    this.uiRoot.innerHTML = `
+      <div class="tactics-2d-screen">
+        <div class="tactics-topbar">
+          <div class="turn-pill p${this.activePlayer}">
+            ${isCpuThinking ? this.rivalLabel : `P${this.activePlayer} TURN`}
+          </div>
+          <div class="hq-versus-pill">
+            <span style="color:var(--p1)">P1本丸 ${
+              p1Hq && (viewer === 1 || p1Hq.revealedBy[viewer]) ? p1Hq.durability : '???'
+            }</span>
+            <span style="color:#64748b">/</span>
+            <span style="color:var(--p2)">${this.isCpuMatch() ? this.rivalLabel : 'P2'}本丸 ${
+              p2Hq && (viewer === 2 || p2Hq.revealedBy[viewer]) ? p2Hq.durability : '???'
+            }</span>
+          </div>
+          <button class="icon-btn" id="btn-retreat-lobby" aria-label="ロビーへ戻る">
+            ${ICONS.retreat}
+          </button>
+        </div>
+
+        <div class="tactics-board-frame">
+          <div class="tactics-center-line"></div>
+          <div class="tactics-fac-layer">${facHtmlList.join('')}</div>
+          <div class="tactics-unit-layer">${unitHtmlList.join('')}</div>
+          <div class="tactics-grid-cells">${cellBtns.join('')}</div>
+        </div>
+
+        <div class="tactics-bottom-bar">
+          <div class="tactics-hint-strip">${hintMsg}</div>
+          <div class="tactics-controls-row">
+            <div class="chip-group">
+              ${
+                isCpuThinking
+                  ? ''
+                  : friendlyUnits
+                      .map((u) => {
+                        const sel = u.id === this.selectedUnitId;
+                        const lockedOut =
+                          Boolean(this.turnMovedUnitId) &&
+                          this.turnMovedUnitId !== u.id;
+                        return `
+                          <button
+                            class="unit-pill ${sel ? `selected p${this.activePlayer}` : ''}"
+                            data-sel-unit="${u.id}"
+                            ${lockedOut ? 'disabled' : ''}
+                            aria-label="${UNIT_SPECS[u.type].name}を選択"
+                          >
+                            <div style="color:${TEAM_COLORS[this.activePlayer].hex};display:flex;">${getUnitSvg(u.type)}</div>
+                            <span class="up-lbl">${UNIT_SPECS[u.type].name.slice(0, 5)}</span>
+                          </button>
+                        `;
+                      })
+                      .join('')
+              }
+            </div>
+
+            <div class="chip-group">
+              ${
+                !isCpuThinking && this.selectedUnitId
+                  ? `
+                    <button class="icon-btn" id="btn-rot-unit" aria-label="ユニット向き回転">${ICONS.rotateRight}</button>
+                    <button class="float-btn primary ${this.activePlayer === 2 ? 'p2' : ''}" id="btn-wait-turn">
+                      ${ICONS.wait}<span>待機</span>
+                    </button>
+                  `
+                  : ''
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.uiRoot
+      .querySelectorAll<HTMLButtonElement>('[data-map-col]')
+      .forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const c = Number(btn.dataset.mapCol);
+          const r = Number(btn.dataset.mapRow);
+          this.handle2DMapCellTap(c, r);
+        });
+      });
+
+    this.uiRoot
+      .querySelectorAll<HTMLButtonElement>('[data-sel-unit]')
+      .forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (btn.dataset.selUnit) this.selectFriendlyUnit(btn.dataset.selUnit);
+        });
+      });
+
+    document
+      .getElementById('btn-rot-unit')
+      ?.addEventListener('click', () => this.rotateSelectedUnit(Math.PI / 4));
+
+    document
+      .getElementById('btn-wait-turn')
+      ?.addEventListener('click', () => this.executeWaitEndTurn());
+
+    document
+      .getElementById('btn-retreat-lobby')
+      ?.addEventListener('click', () => this.enterLobby());
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. State B (Fullscreen 3D TPS Smash) & State C (3D Physics) & Result Modal
+  // ---------------------------------------------------------------------------
+  private render3DBattleOverlayUI(): void {
+    const p = this.activePlayer;
+    const attacker = this.units.find((u) => u.id === this.selectedUnitId);
+
+    const phaseLabel =
+      this.phase === 'smash_aim'
+        ? this.smashTarget?.kind === 'hq'
+          ? '本丸ダイレクト攻撃!'
+          : this.aimHitsEnemyHq
+          ? '本丸クラッシュ軌道!'
+          : attacker?.isRanged
+          ? '遠距離スナイプ調整'
+          : '左右スワイプで角度調整'
+        : this.phase === 'physics'
+        ? 'チェイン中'
+        : '決着';
+
+    const topRightHtml =
+      this.phase === 'smash_aim'
+        ? `<button class="cancel-smash-btn" id="btn-cancel-smash">${ICONS.close}<span>マップへ戻る</span></button>`
+        : `<button class="icon-btn" id="btn-retreat-3d" aria-label="ロビーへ戻る">${ICONS.retreat}</button>`;
+
+    const smashHudHtml =
+      this.phase === 'smash_aim'
+        ? `
+          ${
+            this.smashTarget?.kind === 'unit'
+              ? `<div class="smash-bottom-hint">画面左右ドラッグで飛ばす向き調整</div>`
+              : ''
+          }
+          <div class="smash-right-hud">
+            <div class="gauge-row">
+              <div class="gauge-labels">
+                <span class="gl-perfect">PERFECT</span>
+                <span class="gl-great">GREAT</span>
+                <span class="gl-good">GOOD</span>
+                <span class="gl-bad">BAD</span>
+              </div>
+              <div class="timing-gauge-track">
+                <div class="tg-zone tg-perfect"></div>
+                <div class="tg-zone tg-great"></div>
+                <div class="tg-zone tg-good"></div>
+                <div class="tg-zone tg-bad"></div>
+                <div id="timing-gauge-mask" class="timing-gauge-mask"></div>
+                <div id="timing-gauge-cursor" class="timing-gauge-cursor"></div>
+              </div>
+            </div>
+            <button class="smash-round-btn" id="btn-fire-smash" aria-label="スマッシュ発射">
+              ${ICONS.smash}
+              <span>smash!</span>
+            </button>
+          </div>
+        `
+        : '';
+
+    const gameOverModalHtml =
+      this.phase === 'game_over' && this.winner
+        ? `
+          <div class="modal-backdrop">
+            <div class="modal-card">
+              <div class="modal-header">
+                <div class="modal-title">${
+                  this.battleMode === 'local'
+                    ? `PLAYER ${this.winner} WIN`
+                    : this.winner === 1
+                    ? 'VICTORY!!'
+                    : 'DEFEAT...'
+                }</div>
+                <span class="turn-pill p${this.winner}">${
+                  this.victoryReason === 'hq_destroyed' ? '本丸撃破' : '敵部隊殲滅'
+                }</span>
+              </div>
+              ${
+                this.lastTrophyDelta !== null
+                  ? `<div style="text-align:center;font-size:15px;font-weight:900;color:${
+                      this.lastTrophyDelta >= 0 ? 'var(--gold)' : '#f87171'
+                    };">トロフィー ${this.lastTrophyDelta >= 0 ? `+${this.lastTrophyDelta}` : this.lastTrophyDelta}</div>`
+                  : ''
+              }
+              <div class="stat-row">
+                <div class="stat-box">
+                  <div class="stat-val" style="color:var(--gold)">${this.matchStats.maxCombo}</div>
+                  <div class="stat-lbl">最大コンボ</div>
+                </div>
+                <div class="stat-box">
+                  <div class="stat-val" style="color:var(--p2)">${this.matchStats.hqCrashHits}</div>
+                  <div class="stat-lbl">本丸激突</div>
+                </div>
+                <div class="stat-box">
+                  <div class="stat-val">${this.matchStats.turnsPlayed}</div>
+                  <div class="stat-lbl">総ターン</div>
+                </div>
+              </div>
+              <button class="battle-go-btn" style="width:100%;height:46px;" id="btn-back-lobby">
+                ホーム画面へ戻る
+              </button>
+            </div>
+          </div>
+        `
+        : '';
+
+    this.uiRoot.innerHTML = `
+      <div class="float-top-left">
+        <div class="turn-badge">
+          <span class="turn-pill p${p}">${this.isCpuMatch() && p === 2 ? this.rivalLabel : `P${p}`}</span>
+          <span class="phase-label">${phaseLabel}</span>
+        </div>
+        <div class="combo-banner ${this.displayCombo >= 2 ? 'active' : ''}">
+          <span class="combo-num">${this.displayCombo}</span>
+          <span class="combo-word">COMBO</span>
+          <span class="combo-mult">x${getComboMultiplier(this.displayCombo).toFixed(2)}</span>
+        </div>
+      </div>
+
+      <div class="float-top-right">
+        ${topRightHtml}
+      </div>
+
+      ${smashHudHtml}
+      ${gameOverModalHtml}
+    `;
+
+    document
+      .getElementById('btn-cancel-smash')
+      ?.addEventListener('click', () => this.cancelSmashAimScreen());
+    document
+      .getElementById('btn-fire-smash')
+      ?.addEventListener('click', () => this.firePlayerSmash());
+    document
+      .getElementById('btn-retreat-3d')
+      ?.addEventListener('click', () => this.enterLobby());
+    document
+      .getElementById('btn-back-lobby')
+      ?.addEventListener('click', () => this.enterLobby());
+
+    if (this.phase === 'smash_aim') {
+      this.updateTimingGaugeDOM();
+    }
+  }
+
+  private buildAchievementsModalHtml(): string {
+    const save = loadSaveData();
     return `
       <div class="modal-backdrop">
         <div class="modal-card">
-          <div style="text-align:center;display:flex;flex-direction:column;gap:4px;">
-            <span class="turn-pill p${w}" style="align-self:center;">${col.label} WIN</span>
-            <div class="modal-title" style="font-size:21px;">${reasonText}</div>
+          <div class="modal-header">
+            <div class="modal-title">実績 (${save.unlockedAchievements.length}/${ACHIEVEMENTS.length})</div>
+            <button class="icon-btn" data-act="close-ach" aria-label="閉じる">${ICONS.close}</button>
           </div>
-
-          <div class="stat-row">
-            <div class="stat-box">
-              <div class="stat-val" style="color:var(--gold);">${this.matchStats.maxCombo}</div>
-              <div class="stat-lbl">最大コンボ</div>
-            </div>
-            <div class="stat-box">
-              <div class="stat-val">${this.matchStats.hqCrashHits}</div>
-              <div class="stat-lbl">本丸激突</div>
-            </div>
-            <div class="stat-box">
-              <div class="stat-val">${save.unlockedAchievements.length}/${ACHIEVEMENTS.length}</div>
-              <div class="stat-lbl">実績解除</div>
-            </div>
-          </div>
-
-          <div class="ach-list" style="max-height:200px;overflow-y:auto;">
+          <div class="ach-list">
             ${ACHIEVEMENTS.map((a) => {
               const unlocked = save.unlockedAchievements.includes(a.id);
               return `
@@ -2018,55 +2467,7 @@ class SmashBordersGame {
                     <span class="ach-title">${a.title}</span>
                     <span class="ach-cond">${a.conditionText}</span>
                   </div>
-                  <span class="ach-badge">${unlocked ? 'UNLOCKED' : 'LOCKED'}</span>
-                </div>
-              `;
-            }).join('')}
-          </div>
-
-          <button class="float-btn primary p${w}" id="btn-play-again">
-            ${ICONS.resetMatch}<span>もう一度対戦する</span>
-          </button>
-        </div>
-      </div>
-    `;
-  }
-
-  private renderAchievementsModalHtml(): string {
-    const save = loadSaveData();
-    return `
-      <div class="modal-backdrop" id="ach-modal-bg">
-        <div class="modal-card">
-          <div class="modal-header">
-            <span class="modal-title">戦績・実績データ</span>
-            <button class="icon-btn" id="btn-close-ach" style="width:36px;height:36px;">${ICONS.close}</button>
-          </div>
-
-          <div class="stat-row">
-            <div class="stat-box">
-              <div class="stat-val" style="color:var(--gold);">${save.bestComboEver}</div>
-              <div class="stat-lbl">歴代最大コンボ</div>
-            </div>
-            <div class="stat-box">
-              <div class="stat-val">${save.totalMatches}</div>
-              <div class="stat-lbl">累計試合数</div>
-            </div>
-            <div class="stat-box">
-              <div class="stat-val">${save.totalAerialKos}</div>
-              <div class="stat-lbl">累計空中撃破</div>
-            </div>
-          </div>
-
-          <div class="ach-list">
-            ${ACHIEVEMENTS.map((a) => {
-              const unlocked = save.unlockedAchievements.includes(a.id);
-              return `
-                <div class="ach-item ${unlocked ? 'unlocked' : ''}">
-                  <div class="ach-info">
-                    <span class="ach-title">${a.title}</span>
-                    <span class="ach-cond">${a.conditionText} (${a.unlockHint})</span>
-                  </div>
-                  <span class="ach-badge">${unlocked ? 'UNLOCKED' : 'LOCKED'}</span>
+                  <span class="ach-badge">${unlocked ? '達成' : '未達成'}</span>
                 </div>
               `;
             }).join('')}
@@ -2074,159 +2475,6 @@ class SmashBordersGame {
         </div>
       </div>
     `;
-  }
-
-  private bindUIEvents(): void {
-    document.getElementById('btn-cam-reset')?.addEventListener('click', () => {
-      this.scene3d.setOverviewMode(this.activePlayer);
-    });
-
-    document.getElementById('btn-match-reset')?.addEventListener('click', () => {
-      this.startNewMatch();
-    });
-
-    document.getElementById('btn-achievements')?.addEventListener('click', () => {
-      this.showAchievementsModal = !this.showAchievementsModal;
-      this.renderUI();
-    });
-
-    document.getElementById('btn-close-ach')?.addEventListener('click', () => {
-      this.showAchievementsModal = false;
-      this.renderUI();
-    });
-
-    document.getElementById('ach-modal-bg')?.addEventListener('click', (e) => {
-      if ((e.target as HTMLElement).id === 'ach-modal-bg') {
-        this.showAchievementsModal = false;
-        this.renderUI();
-      }
-    });
-
-    // Setup Modal Events
-    this.uiRoot.querySelectorAll<HTMLElement>('[data-map-idx]').forEach((el) => {
-      el.addEventListener('click', () => {
-        this.selectedMapIdx[this.activePlayer] = Number(el.dataset.mapIdx);
-        this.assembleDualMaps();
-        this.renderUI();
-      });
-    });
-
-    document.getElementById('btn-open-map-edit')?.addEventListener('click', () => {
-      this.openMapEditor();
-    });
-
-    this.uiRoot.querySelectorAll<HTMLElement>('[data-slot-idx]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const idx = Number(el.dataset.slotIdx);
-        const draft = this.teamDrafts[this.activePlayer];
-        if (idx >= 0 && idx < draft.length) {
-          draft.splice(idx, 1);
-          this.renderUI();
-        }
-      });
-    });
-
-    this.uiRoot.querySelectorAll<HTMLElement>('[data-add-type]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const t = el.dataset.addType as UnitType;
-        this.focusedRosterType = t;
-        const draft = this.teamDrafts[this.activePlayer];
-        if (draft.length < 3) {
-          draft.push(t);
-        } else {
-          draft[2] = t;
-        }
-        this.renderUI();
-      });
-    });
-
-    document.getElementById('btn-confirm-setup')?.addEventListener('click', () => {
-      if (this.teamDrafts[this.activePlayer].length !== 3) return;
-      if (this.activePlayer === 1) {
-        this.activePlayer = 2;
-        this.scene3d.setOverviewMode(2);
-        this.renderUI();
-      } else {
-        this.enterPlacementPhase(1);
-      }
-    });
-
-    // Map Editor Events
-    this.uiRoot.querySelectorAll<HTMLElement>('[data-edit-tool]').forEach((el) => {
-      el.addEventListener('click', () => {
-        this.editorTool = el.dataset.editTool as MapEditTool;
-        this.syncEditorGhost();
-        this.renderUI();
-      });
-    });
-
-    document.getElementById('btn-save-map')?.addEventListener('click', () => {
-      this.saveAndExitMapEditor();
-    });
-
-    document.getElementById('btn-cancel-map')?.addEventListener('click', () => {
-      this.cancelMapEditor();
-    });
-
-    // Placement & Tactics Unit Selection
-    this.uiRoot.querySelectorAll<HTMLElement>('[data-unit-id]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const uid = el.dataset.unitId ?? null;
-        if (!uid) return;
-        if (this.phase === 'tactics') {
-          this.selectTacticsUnit(uid);
-        } else {
-          this.selectedUnitId = uid;
-          this.renderUI();
-        }
-      });
-    });
-
-    document.getElementById('btn-rot-left')?.addEventListener('click', () => {
-      if (this.phase === 'placement' && this.selectedUnitId) {
-        const u = this.units.find((x) => x.id === this.selectedUnitId);
-        if (u) u.yaw += Math.PI / 4;
-      }
-    });
-
-    document.getElementById('btn-rot-right')?.addEventListener('click', () => {
-      if (this.phase === 'map_edit') {
-        this.editorYaw -= Math.PI / 2;
-        this.syncEditorGhost();
-      } else if (this.phase === 'tactics') {
-        this.destYaw -= Math.PI / 4;
-      }
-    });
-
-    document.getElementById('btn-confirm-place')?.addEventListener('click', () => {
-      if (this.activePlayer === 1) {
-        this.enterPlacementPhase(2);
-      } else {
-        this.enterTacticsTurn(1);
-      }
-    });
-
-    document.getElementById('btn-wait-turn')?.addEventListener('click', () => {
-      this.executeWaitTurn();
-    });
-
-    document.getElementById('btn-cancel-smash')?.addEventListener('click', () => {
-      this.cancelSmashToTactics();
-    });
-
-    const smashBtn = document.getElementById('btn-smash-fire');
-    smashBtn?.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      this.fireSmashWithTiming();
-    });
-    smashBtn?.addEventListener('click', () => {
-      this.fireSmashWithTiming();
-    });
-
-    document.getElementById('btn-play-again')?.addEventListener('click', () => {
-      this.startNewMatch();
-    });
   }
 }
 

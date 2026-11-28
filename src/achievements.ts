@@ -62,6 +62,8 @@ export function loadSaveData(): SaveData {
         bestComboEver: 0,
         totalMatches: 0,
         totalAerialKos: 0,
+        clearedStages: [],
+        trophies: 100,
       };
     }
     const parsed = JSON.parse(raw) as Partial<SaveData>;
@@ -75,6 +77,10 @@ export function loadSaveData(): SaveData {
         typeof parsed.totalMatches === 'number' ? parsed.totalMatches : 0,
       totalAerialKos:
         typeof parsed.totalAerialKos === 'number' ? parsed.totalAerialKos : 0,
+      clearedStages: Array.isArray(parsed.clearedStages)
+        ? parsed.clearedStages
+        : [],
+      trophies: typeof parsed.trophies === 'number' ? parsed.trophies : 100,
     };
   } catch {
     return {
@@ -82,6 +88,8 @@ export function loadSaveData(): SaveData {
       bestComboEver: 0,
       totalMatches: 0,
       totalAerialKos: 0,
+      clearedStages: [],
+      trophies: 100,
     };
   }
 }
@@ -94,9 +102,26 @@ export function saveSaveData(data: SaveData): void {
   }
 }
 
+export function recordStageClear(stageId: string): void {
+  const save = loadSaveData();
+  if (!save.clearedStages.includes(stageId)) {
+    save.clearedStages.push(stageId);
+    saveSaveData(save);
+  }
+}
+
+export function updateTrophies(delta: number): { before: number; after: number } {
+  const save = loadSaveData();
+  const before = save.trophies;
+  const after = Math.max(0, before + delta);
+  save.trophies = after;
+  saveSaveData(save);
+  return { before, after };
+}
+
 export function evaluateAchievements(
   stats: MatchStats,
-  opts: { matchFinished?: boolean; flawlessWinner?: boolean } = {}
+  opts: { matchFinished?: boolean; playerWon?: boolean; flawlessWinner?: boolean } = {}
 ): AchievementDef[] {
   const save = loadSaveData();
   const newlyUnlocked: AchievementDef[] = [];
@@ -125,9 +150,11 @@ export function evaluateAchievements(
   if (opts.matchFinished) {
     save.totalMatches += 1;
     save.totalAerialKos += stats.aerialKos;
-    tryUnlock('first_match_win');
-    if (opts.flawlessWinner) {
-      tryUnlock('flawless_win');
+    if (opts.playerWon !== false) {
+      tryUnlock('first_match_win');
+      if (opts.flawlessWinner) {
+        tryUnlock('flawless_win');
+      }
     }
   }
 

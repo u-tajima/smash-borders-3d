@@ -38,6 +38,7 @@ interface UnitVisual {
 interface FacilityVisual {
   type: FacilityType;
   owner: PlayerId | 0;
+  shrouded: boolean;
   spanCols: number;
   spanRows: number;
   root: THREE.Group;
@@ -48,7 +49,7 @@ interface FacilityVisual {
   bumperFrontMat?: THREE.MeshStandardMaterial;
   hqCoreOrb?: THREE.Mesh;
   hqRing?: THREE.Mesh;
-  hqTargetFrame?: THREE.LineLoop;
+  shroudBeacon?: THREE.Mesh;
 }
 
 interface ActiveVfx {
@@ -59,7 +60,6 @@ interface ActiveVfx {
 }
 
 export interface GridHighlightState {
-  placementPlayer: PlayerId | null;
   mapEditHalf: boolean;
   reachableCells: GridCoord[];
   destCell: GridCoord | null;
@@ -124,6 +124,7 @@ export class Scene3D {
   private aimGroup = new THREE.Group();
   private fanFillMesh!: THREE.Mesh;
   private fanBorderLine!: THREE.Line;
+  private sniperSightLine!: THREE.Line;
   private mainDottedLine!: THREE.Line;
   private dotMeshes: THREE.Mesh[] = [];
   private reflectDottedLine!: THREE.Line;
@@ -198,6 +199,18 @@ export class Scene3D {
       })
     );
 
+    this.sniperSightLine = new THREE.Line(
+      new THREE.BufferGeometry(),
+      new THREE.LineDashedMaterial({
+        color: 0x34d399,
+        dashSize: 0.35,
+        gapSize: 0.2,
+        transparent: true,
+        opacity: 0.85,
+      })
+    );
+    this.sniperSightLine.visible = false;
+
     this.mainDottedLine = new THREE.Line(
       new THREE.BufferGeometry(),
       new THREE.LineDashedMaterial({
@@ -268,6 +281,7 @@ export class Scene3D {
     this.aimGroup.add(
       this.fanFillMesh,
       this.fanBorderLine,
+      this.sniperSightLine,
       this.mainDottedLine,
       this.reflectDottedLine,
       this.hitBullseyeGroup
@@ -350,7 +364,6 @@ export class Scene3D {
     );
     this.scene.add(gridLines);
 
-    // Center dividing line between P1's 4x8 map and P2's 4x8 map (Z = 0)
     this.centerBorderLine = new THREE.Mesh(
       new THREE.PlaneGeometry(S, 0.1),
       new THREE.MeshBasicMaterial({
@@ -538,43 +551,66 @@ export class Scene3D {
     aimYaw: number
   ): void {
     this.cameraMode = 'tps';
-    const tpsFov = this.camera.aspect < 0.75 ? 68 : 54;
+    const isPortrait = this.camera.aspect < 0.75;
+    const tpsFov = isPortrait ? 68 : 54;
     if (this.camera.fov !== tpsFov) {
       this.camera.fov = tpsFov;
       this.camera.clearViewOffset();
       this.camera.updateProjectionMatrix();
     }
 
-    this.tpsEnemyPos.set(targetPos.x, 0, targetPos.z);
+    this.tpsEnemyPos.set(targetPos.x, targetPos.y, targetPos.z);
 
     const baseDx = targetPos.x - attackerPos.x;
     const baseDz = targetPos.z - attackerPos.z;
-    const baseLen = Math.hypot(baseDx, baseDz) || 1;
+    const horizDist = Math.hypot(baseDx, baseDz);
+    const baseLen = horizDist || 1;
     const bnx = baseDx / baseLen;
     const bnz = baseDz / baseLen;
 
     const aimX = Math.sin(aimYaw);
     const aimZ = Math.cos(aimYaw);
 
-    let fwdX = bnx * 0.7 + aimX * 0.3;
-    let fwdZ = bnz * 0.7 + aimZ * 0.3;
+    let fwdX = bnx * 0.68 + aimX * 0.32;
+    let fwdZ = bnz * 0.68 + aimZ * 0.32;
     const fLen = Math.hypot(fwdX, fwdZ) || 1;
     fwdX /= fLen;
     fwdZ /= fLen;
 
-    const backDist = this.camera.aspect < 0.75 ? 6.8 : 6.2;
-    const camHeight = this.camera.aspect < 0.75 ? 4.3 : 3.9;
+    if (horizDist > 4.2) {
+      // Sniper long-range scope TPS: frame target & its orange sector fan without hovering inside attacker!
+      const scopeBack = isPortrait ? 5.8 : 5.4;
+      let camX = targetPos.x - fwdX * scopeBack;
+      let camZ = targetPos.z - fwdZ * scopeBack;
+      let scopeHeight = targetPos.y + (isPortrait ? 4.4 : 4.0);
 
-    this.tpsTargetPos.set(
-      attackerPos.x - fwdX * backDist,
-      camHeight,
-      attackerPos.z - fwdZ * backDist
-    );
-    this.tpsTargetLook.set(
-      targetPos.x + fwdX * 5.0,
-      0.95,
-      targetPos.z + fwdZ * 5.0
-    );
+      if (Math.hypot(camX - attackerPos.x, camZ - attackerPos.z) < 2.3) {
+        camX = attackerPos.x - fwdX * 5.2;
+        camZ = attackerPos.z - fwdZ * 5.2;
+        scopeHeight = Math.max(scopeHeight, attackerPos.y + 3.9);
+      }
+
+      this.tpsTargetPos.set(camX, scopeHeight, camZ);
+      this.tpsTargetLook.set(
+        targetPos.x + fwdX * 4.6,
+        targetPos.y + 0.9,
+        targetPos.z + fwdZ * 4.6
+      );
+    } else {
+      const backDist = isPortrait ? 6.8 : 6.2;
+      const camHeight =
+        Math.max(attackerPos.y, targetPos.y) + (isPortrait ? 4.3 : 3.9);
+      this.tpsTargetPos.set(
+        attackerPos.x - fwdX * backDist,
+        camHeight,
+        attackerPos.z - fwdZ * backDist
+      );
+      this.tpsTargetLook.set(
+        targetPos.x + fwdX * 5.0,
+        targetPos.y + 0.95,
+        targetPos.z + fwdZ * 5.0
+      );
+    }
   }
 
   public orbitBy(deltaX: number, deltaY: number): void {
@@ -613,20 +649,6 @@ export class Scene3D {
       return;
     }
 
-    if (hl.placementPlayer) {
-      const rows = hl.placementPlayer === 1 ? GRID.p1SpawnRows : GRID.p2SpawnRows;
-      const colHex = TEAM_COLORS[hl.placementPlayer].num;
-      for (const r of rows) {
-        for (let c = 0; c < GRID.cols; c++) {
-          const m = this.cellOverlays[c][r];
-          m.visible = true;
-          const mat = m.material as THREE.MeshBasicMaterial;
-          mat.color.setHex(colHex);
-          mat.opacity = 0.18;
-        }
-      }
-    }
-
     const moveHex = TEAM_COLORS[activePlayer].num;
     for (const cell of hl.reachableCells) {
       if (!isValidCell(cell.col, cell.row)) continue;
@@ -634,25 +656,7 @@ export class Scene3D {
       m.visible = true;
       const mat = m.material as THREE.MeshBasicMaterial;
       mat.color.setHex(moveHex);
-      mat.opacity = 0.25;
-    }
-
-    for (const eCell of hl.adjacentEnemyCells) {
-      if (!isValidCell(eCell.col, eCell.row)) continue;
-      const m = this.cellOverlays[eCell.col][eCell.row];
-      m.visible = true;
-      const mat = m.material as THREE.MeshBasicMaterial;
-      mat.color.setHex(0xf97316);
-      mat.opacity = 0.38;
-    }
-
-    for (const hCell of hl.attackableHqCells) {
-      if (!isValidCell(hCell.col, hCell.row)) continue;
-      const m = this.cellOverlays[hCell.col][hCell.row];
-      m.visible = true;
-      const mat = m.material as THREE.MeshBasicMaterial;
-      mat.color.setHex(0xef4444);
-      mat.opacity = 0.44;
+      mat.opacity = 0.22;
     }
 
     for (const tCell of hl.targetedCells) {
@@ -668,12 +672,6 @@ export class Scene3D {
       const p = cellToWorld(hl.destCell.col, hl.destCell.row);
       this.destFrameMesh.position.set(p.x, 0, p.z);
       this.destFrameMesh.visible = true;
-
-      const m = this.cellOverlays[hl.destCell.col][hl.destCell.row];
-      m.visible = true;
-      const mat = m.material as THREE.MeshBasicMaterial;
-      mat.color.setHex(0xfef08a);
-      mat.opacity = 0.32;
     }
   }
 
@@ -734,7 +732,6 @@ export class Scene3D {
     let sniperBoxGroup: THREE.Group | undefined;
 
     if (u.type === 'tank') {
-      // Heavy 6-sided Fortress Shield Pillar + Twin Armor Plates + Golden Hexagonal Anchor Field
       const hexCore = new THREE.Mesh(
         new THREE.CylinderGeometry(u.radius * 0.92, u.radius * 1.02, u.height, 6),
         bodyMat
@@ -855,10 +852,10 @@ export class Scene3D {
       bodyGroup.add(cyl);
 
       const barrel = new THREE.Mesh(
-        new THREE.BoxGeometry(0.22, 0.22, u.radius + 0.6),
+        new THREE.BoxGeometry(0.22, 0.22, u.radius + 0.65),
         accentMat
       );
-      barrel.position.set(0, u.height * 0.66, u.radius * 0.62);
+      barrel.position.set(0, u.height * 0.66, u.radius * 0.65);
       bodyGroup.add(barrel);
 
       sniperBoxGroup = new THREE.Group();
@@ -1044,16 +1041,64 @@ export class Scene3D {
   private buildFacilityMesh(
     type: FacilityType,
     owner: PlayerId | 0 = 0,
-    isGhost = false
+    isGhost = false,
+    shrouded = false
   ): FacilityVisual {
     const root = new THREE.Group();
     const spec = FACILITY_SPECS[type];
     const W = spec.spanCols * GRID.cellSize;
     const D = spec.spanRows * GRID.cellSize;
+
+    // Unrevealed Enemy Facility: Uniform Mysterious Hologram Shroud Cuboid (presence known, type hidden!)
+    if (shrouded) {
+      const shroudH = 2.5;
+      const shroudGeo = new THREE.BoxGeometry(W, shroudH, D);
+      const shroudMat = new THREE.MeshStandardMaterial({
+        color: 0x1e293b,
+        emissive: 0x0f172a,
+        emissiveIntensity: 0.4,
+        roughness: 0.72,
+        metalness: 0.25,
+      });
+      const shroudBox = new THREE.Mesh(shroudGeo, shroudMat);
+      shroudBox.position.y = shroudH * 0.5;
+      root.add(shroudBox);
+
+      const edges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(shroudGeo),
+        new THREE.LineBasicMaterial({
+          color: 0x64748b,
+          transparent: true,
+          opacity: 0.85,
+        })
+      );
+      edges.position.y = shroudH * 0.5;
+      root.add(edges);
+
+      const shroudBeacon = new THREE.Mesh(
+        new THREE.OctahedronGeometry(spec.spanCols === 2 ? 0.55 : 0.36, 0),
+        new THREE.MeshBasicMaterial({
+          color: 0x94a3b8,
+          wireframe: true,
+        })
+      );
+      shroudBeacon.position.y = shroudH + 0.55;
+      root.add(shroudBeacon);
+
+      return {
+        type,
+        owner,
+        shrouded: true,
+        spanCols: spec.spanCols,
+        spanRows: spec.spanRows,
+        root,
+        shroudBeacon,
+      };
+    }
+
     const H = spec.height;
 
     if (type === 'hq') {
-      // 2x2 本丸コア (HQ Fortress Tower with glowing team energy core!)
       const teamNum =
         owner === 1
           ? TEAM_COLORS[1].num
@@ -1074,7 +1119,6 @@ export class Scene3D {
       baseBox.position.y = baseH * 0.5;
       root.add(baseBox);
 
-      // Team-colored trim bands around the HQ cuboid
       const band = new THREE.Mesh(
         new THREE.BoxGeometry(W * 1.005, 0.28, D * 1.005),
         new THREE.MeshStandardMaterial({
@@ -1087,7 +1131,6 @@ export class Scene3D {
       band.position.y = baseH - 0.22;
       root.add(band);
 
-      // Glowing Central Energy Reactor Orb & Crown Ring
       const hqCoreOrb = new THREE.Mesh(
         new THREE.OctahedronGeometry(0.92, 2),
         new THREE.MeshStandardMaterial({
@@ -1118,6 +1161,7 @@ export class Scene3D {
       return {
         type,
         owner,
+        shrouded: false,
         spanCols: spec.spanCols,
         spanRows: spec.spanRows,
         root,
@@ -1175,6 +1219,7 @@ export class Scene3D {
       return {
         type,
         owner,
+        shrouded: false,
         spanCols: spec.spanCols,
         spanRows: spec.spanRows,
         root,
@@ -1182,13 +1227,14 @@ export class Scene3D {
       };
     }
 
-    if (type === 'block') {
+    if (type === 'block' || type === 'tower') {
+      const isTower = type === 'tower';
       const blockMat = new THREE.MeshStandardMaterial({
-        color: 0x334155,
-        roughness: 0.68,
-        metalness: 0.25,
-        emissive: 0x0f172a,
-        emissiveIntensity: 0.3,
+        color: isTower ? 0x1e3a5f : 0x334155,
+        roughness: 0.64,
+        metalness: 0.28,
+        emissive: isTower ? 0x0c4a6e : 0x0f172a,
+        emissiveIntensity: 0.32,
         transparent: isGhost,
         opacity: isGhost ? 0.58 : 1,
       });
@@ -1197,19 +1243,25 @@ export class Scene3D {
       box.position.y = H * 0.5;
       root.add(box);
 
-      const roofTrim = new THREE.Mesh(
-        new THREE.BoxGeometry(W * 0.92, 0.12, D * 0.92),
-        new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.5 })
+      // Walkable Rooftop Platform Pad (clearly signals climbable rooftop!)
+      const roofPad = new THREE.Mesh(
+        new THREE.BoxGeometry(W * 0.88, 0.1, D * 0.88),
+        new THREE.MeshStandardMaterial({
+          color: isTower ? 0x0ea5e9 : 0x475569,
+          emissive: 0x38bdf8,
+          emissiveIntensity: isTower ? 0.28 : 0.14,
+          roughness: 0.45,
+        })
       );
-      roofTrim.position.y = H + 0.04;
-      root.add(roofTrim);
+      roofPad.position.y = H + 0.03;
+      root.add(roofPad);
 
       const edges = new THREE.LineSegments(
         new THREE.EdgesGeometry(boxGeo),
         new THREE.LineBasicMaterial({
-          color: 0x94a3b8,
+          color: isTower ? 0x38bdf8 : 0x94a3b8,
           transparent: true,
-          opacity: 0.65,
+          opacity: 0.72,
         })
       );
       edges.position.y = H * 0.5;
@@ -1218,6 +1270,7 @@ export class Scene3D {
       return {
         type,
         owner,
+        shrouded: false,
         spanCols: spec.spanCols,
         spanRows: spec.spanRows,
         root,
@@ -1274,6 +1327,7 @@ export class Scene3D {
       return {
         type,
         owner,
+        shrouded: false,
         spanCols: spec.spanCols,
         spanRows: spec.spanRows,
         root,
@@ -1325,6 +1379,7 @@ export class Scene3D {
       return {
         type,
         owner,
+        shrouded: false,
         spanCols: spec.spanCols,
         spanRows: spec.spanRows,
         root,
@@ -1387,6 +1442,7 @@ export class Scene3D {
     return {
       type,
       owner,
+      shrouded: false,
       spanCols: spec.spanCols,
       spanRows: spec.spanRows,
       root,
@@ -1414,7 +1470,7 @@ export class Scene3D {
     const spec = FACILITY_SPECS[type];
     if (this.ghostType !== type || !this.ghostGroup) {
       if (this.ghostGroup) this.scene.remove(this.ghostGroup);
-      const vis = this.buildFacilityMesh(type, 1, true);
+      const vis = this.buildFacilityMesh(type, 1, true, false);
       const W = spec.spanCols * GRID.cellSize;
       const D = spec.spanRows * GRID.cellSize;
       const validPlane = new THREE.Mesh(
@@ -1451,6 +1507,7 @@ export class Scene3D {
 
   public updateSmashAimVisuals(
     opts: {
+      attackerPos?: Vec3;
       enemyPos: Vec3;
       baseYaw: number;
       fanHalfAngle: number;
@@ -1464,7 +1521,24 @@ export class Scene3D {
     }
 
     this.aimGroup.visible = true;
-    const { enemyPos, baseYaw, fanHalfAngle, traj, directHqMode } = opts;
+    const { attackerPos, enemyPos, baseYaw, fanHalfAngle, traj, directHqMode } = opts;
+
+    // Show Sniper Sight Line when aiming from afar (> 1.5 cells)
+    if (
+      attackerPos &&
+      Math.hypot(enemyPos.x - attackerPos.x, enemyPos.z - attackerPos.z) >
+        GRID.cellSize * 1.55
+    ) {
+      this.sniperSightLine.visible = true;
+      this.sniperSightLine.geometry.dispose();
+      this.sniperSightLine.geometry = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(attackerPos.x, attackerPos.y + 1.05, attackerPos.z),
+        new THREE.Vector3(enemyPos.x, enemyPos.y + 0.9, enemyPos.z),
+      ]);
+      this.sniperSightLine.computeLineDistances();
+    } else {
+      this.sniperSightLine.visible = false;
+    }
 
     if (directHqMode) {
       this.fanFillMesh.visible = false;
@@ -1484,7 +1558,7 @@ export class Scene3D {
     const segs = 32;
     const fanPositions: number[] = [];
     const borderPts: THREE.Vector3[] = [];
-    const yFan = 0.08;
+    const yFan = enemyPos.y + 0.08;
 
     borderPts.push(new THREE.Vector3(enemyPos.x, yFan + 0.01, enemyPos.z));
 
@@ -1589,26 +1663,42 @@ export class Scene3D {
       this.triggerShake(ev.shakeIntensity);
     }
 
-    if (ev.kind === 'follow_sniper' && ev.sourcePos) {
-      const pts = [
-        new THREE.Vector3(ev.sourcePos.x, ev.sourcePos.y, ev.sourcePos.z),
-        new THREE.Vector3(ev.position.x, ev.position.y, ev.position.z),
-      ];
-      const mat = new THREE.LineBasicMaterial({
-        color: 0x6ee7b7,
+    if ((ev.kind === 'follow_sniper' || ev.kind === 'snipe_shot') && ev.sourcePos) {
+      const start = new THREE.Vector3(ev.sourcePos.x, ev.sourcePos.y, ev.sourcePos.z);
+      const end = new THREE.Vector3(ev.position.x, ev.position.y, ev.position.z);
+      const dir = new THREE.Vector3().subVectors(end, start);
+      const len = Math.max(0.2, dir.length());
+
+      const beamMat = new THREE.MeshBasicMaterial({
+        color: ev.kind === 'snipe_shot' ? 0x34d399 : 0x6ee7b7,
         transparent: true,
-        opacity: 1,
+        opacity: 0.95,
+        depthWrite: false,
       });
-      const beam = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat);
-      this.scene.add(beam);
+      const cylGeo = new THREE.CylinderGeometry(
+        ev.kind === 'snipe_shot' ? 0.14 : 0.1,
+        ev.kind === 'snipe_shot' ? 0.14 : 0.1,
+        len,
+        10
+      );
+      cylGeo.rotateX(Math.PI / 2);
+      const beamMesh = new THREE.Mesh(cylGeo, beamMat);
+      beamMesh.position.copy(start).addScaledVector(dir, 0.5);
+      beamMesh.lookAt(end);
+      this.scene.add(beamMesh);
+
       this.vfxList.push({
-        mesh: beam,
+        mesh: beamMesh,
         age: 0,
-        duration: 0.34,
+        duration: ev.kind === 'snipe_shot' ? 0.42 : 0.34,
         onUpdate: (t) => {
-          mat.opacity = 1 - t;
+          beamMat.opacity = 0.95 * (1 - t);
+          const s = 1 - t * 0.65;
+          beamMesh.scale.set(s, s, 1);
         },
       });
+
+      if (ev.kind === 'snipe_shot') return;
     }
 
     if (ev.kind === 'follow_tricker' && ev.label === 'AERIAL LINK') {
@@ -1694,10 +1784,18 @@ export class Scene3D {
     dt: number,
     units: UnitState[],
     facilities: FacilityState[],
+    viewerPlayer: PlayerId,
     activePlayer: PlayerId,
+    visionCells: Set<string>,
     selectedUnitId: string | null,
     targetedUnitId: string | null,
-    previewDest: { unitId: string; col: number; row: number; yaw: number } | null,
+    previewDest: {
+      unitId: string;
+      col: number;
+      row: number;
+      elev: number;
+      yaw: number;
+    } | null,
     phase: GamePhase
   ): void {
     this.elapsed += dt;
@@ -1712,6 +1810,26 @@ export class Scene3D {
         this.unitVisuals.set(u.id, vis);
       }
 
+      // Fog of War: Hide all units during local handoff, and hide unseen stationary enemy units!
+      const isVisibleToViewer =
+        phase !== 'handoff' &&
+        (phase === 'lobby' ||
+          phase === 'game_over' ||
+          u.owner === viewerPlayer ||
+          u.flying ||
+          u.id === targetedUnitId ||
+          visionCells.has(`${u.col},${u.row}`));
+
+      if (!isVisibleToViewer) {
+        vis.root.visible = false;
+        vis.shadowMesh.visible = false;
+        vis.altitudeLine.visible = false;
+        continue;
+      }
+
+      vis.root.visible = true;
+      vis.shadowMesh.visible = true;
+
       let drawX = u.x;
       let drawY = u.y;
       let drawZ = u.z;
@@ -1724,7 +1842,7 @@ export class Scene3D {
       ) {
         const p = cellToWorld(previewDest.col, previewDest.row);
         drawX = p.x;
-        drawY = 0;
+        drawY = previewDest.elev;
         drawZ = p.z;
         drawYaw = previewDest.yaw;
       }
@@ -1757,18 +1875,15 @@ export class Scene3D {
       const isFriendly = u.owner === activePlayer;
       const isSelectedAttacker =
         (phase === 'tactics' || phase === 'smash_aim') && u.id === selectedUnitId;
-      const readyFactor =
-        phase === 'placement'
-          ? 1.05
-          : isSelectedAttacker
-          ? 0.18
-          : isFriendly && !u.followUpUsed
-          ? 1.0 + Math.sin(this.elapsed * 4.5) * 0.12
-          : isFriendly && u.followUpUsed
-          ? 0.2
-          : u.isAnchor
-          ? 0.75 // Enemy Tank's golden anchor aura stays clearly visible so attackers see the anchor!
-          : 0.34;
+      const readyFactor = isSelectedAttacker
+        ? 0.18
+        : isFriendly && !u.followUpUsed
+        ? 1.0 + Math.sin(this.elapsed * 4.5) * 0.12
+        : isFriendly && u.followUpUsed
+        ? 0.2
+        : u.isAnchor
+        ? 0.75
+        : 0.34;
 
       for (let mi = 0; mi < vis.followMaterials.length; mi++) {
         const mat = vis.followMaterials[mi];
@@ -1818,17 +1933,32 @@ export class Scene3D {
       if (f.durability <= 0 && f.type !== 'hq') continue;
       if (f.type === 'hq' && f.durability <= 0 && phase === 'game_over') continue;
       liveFacIds.add(f.id);
+
+      const shouldShroud =
+        phase === 'handoff' ||
+        (phase !== 'lobby' &&
+          phase !== 'game_over' &&
+          f.owner !== viewerPlayer &&
+          !f.revealedBy[viewerPlayer]);
+
       let fvis = this.facilityVisuals.get(f.id);
-      if (!fvis || fvis.type !== f.type || fvis.owner !== f.owner) {
+      if (
+        !fvis ||
+        fvis.type !== f.type ||
+        fvis.owner !== f.owner ||
+        fvis.shrouded !== shouldShroud
+      ) {
         if (fvis) this.scene.remove(fvis.root);
-        fvis = this.buildFacilityMesh(f.type, f.owner, false);
+        fvis = this.buildFacilityMesh(f.type, f.owner, false, shouldShroud);
         this.scene.add(fvis.root);
         this.facilityVisuals.set(f.id, fvis);
       }
       fvis.root.position.set(f.x, 0, f.z);
-      fvis.root.rotation.y = f.yaw;
+      fvis.root.rotation.y = shouldShroud ? 0 : f.yaw;
 
-      if (f.type === 'hq' && fvis.hqCoreOrb && fvis.hqRing) {
+      if (shouldShroud && fvis.shroudBeacon) {
+        fvis.shroudBeacon.rotation.y = this.elapsed * 1.1;
+      } else if (f.type === 'hq' && fvis.hqCoreOrb && fvis.hqRing) {
         fvis.hqCoreOrb.rotation.y = this.elapsed * 1.4;
         fvis.hqRing.rotation.z = this.elapsed * 0.9;
         const hitJitter =
@@ -1912,10 +2042,11 @@ export class Scene3D {
     for (const f of facilities) {
       const fvis = this.facilityVisuals.get(f.id);
       if (!fvis) continue;
-      if (!f.blocksMovement) continue;
+      if (!f.blocksMovement && !fvis.shrouded) continue;
 
       let occluding = false;
-      if (this.cameraMode === 'tps' && f.height > 1.2) {
+      const effHeight = fvis.shrouded ? 2.5 : f.height;
+      if (this.cameraMode === 'tps' && effHeight > 1.2) {
         const sx = this.tpsEnemyPos.x - cam.x;
         const sz = this.tpsEnemyPos.z - cam.z;
         const segLen2 = sx * sx + sz * sz;
@@ -1932,7 +2063,7 @@ export class Scene3D {
         }
       }
 
-      const targetOpacity = occluding ? 0.2 : 1;
+      const targetOpacity = occluding ? 0.22 : 1;
       fvis.root.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         if (!mesh.isMesh) return;

@@ -15,6 +15,7 @@ import {
   HalfMapPreset,
   PhysicsEvent,
   PlayerId,
+  ReachableCell,
   TimingJudgement,
   TrajectoryResult,
   UnitState,
@@ -70,7 +71,7 @@ export function computeHalfMapCost(preset: HalfMapPreset): number {
 
 /**
  * Validates an 8x4 half-map: checks bounds, no overlaps, cost <= MAP_BUDGET_MAX,
- * >= 3 walkable spawn cells, and at least 1 walkable path from frontline (localRow 0) to adjacent to HQ!
+ * >= 4 walkable spawn cells, and at least 1 reachable path (including climbable buildings) to HQ!
  */
 export function validateHalfMap(preset: HalfMapPreset): {
   valid: boolean;
@@ -82,7 +83,7 @@ export function validateHalfMap(preset: HalfMapPreset): {
     preset.hqLocalRow < 1 ||
     preset.hqLocalRow + 2 > 4
   ) {
-    return { valid: false, reason: '本丸は後方エリア内に配置してください' };
+    return { valid: false, reason: '本丸は後方エリア(下3列)内に配置してください' };
   }
 
   const cost = computeHalfMapCost(preset);
@@ -91,7 +92,9 @@ export function validateHalfMap(preset: HalfMapPreset): {
   }
 
   const occupied = new Set<string>();
-  const solidBlocked = new Set<string>();
+  const hardImpassable = new Set<string>();
+  const floorPadSet = new Set<string>();
+
   const hqCells = getFacilityCells({
     col: preset.hqLocalCol,
     row: preset.hqLocalRow,
@@ -101,7 +104,7 @@ export function validateHalfMap(preset: HalfMapPreset): {
   for (const hc of hqCells) {
     const key = `${hc.col},${hc.row}`;
     occupied.add(key);
-    solidBlocked.add(key);
+    hardImpassable.add(key);
   }
 
   for (const item of preset.items) {
@@ -125,11 +128,16 @@ export function validateHalfMap(preset: HalfMapPreset): {
         return { valid: false, reason: '施設同士または本丸が重なっています' };
       }
       occupied.add(key);
-      if (spec.blocksMovement) solidBlocked.add(key);
+      if (spec.blocksMovement && !spec.climbable) {
+        hardImpassable.add(key);
+      }
+      if (!spec.blocksMovement) {
+        floorPadSet.add(key);
+      }
     }
   }
 
-  // Ensure >= 4 empty spawn cells in localRow 1..3
+  // Ensure >= 4 empty ground spawn cells in localRow 1..3
   let emptyBackCells = 0;
   for (let r = 1; r < 4; r++) {
     for (let c = 0; c < GRID.cols; c++) {
@@ -137,15 +145,15 @@ export function validateHalfMap(preset: HalfMapPreset): {
     }
   }
   if (emptyBackCells < 4) {
-    return { valid: false, reason: 'ユニット配置用の空きマスが不足しています' };
+    return { valid: false, reason: 'ユニット初期配置用の空きマスが不足しています' };
   }
 
-  // BFS from frontline (localRow = 0) to verify HQ isn't 100% walled off
+  // BFS from frontline (localRow = 0) to verify HQ isn't walled off by non-climbable blocks
   const queue: GridCoord[] = [];
   const visited = new Set<string>();
   for (let c = 0; c < GRID.cols; c++) {
     const key = `${c},0`;
-    if (!solidBlocked.has(key)) {
+    if (!hardImpassable.has(key)) {
       visited.add(key);
       queue.push({ col: c, row: 0 });
     }
@@ -162,9 +170,10 @@ export function validateHalfMap(preset: HalfMapPreset): {
   while (queue.length > 0) {
     const cur = queue.shift()!;
     const curKey = `${cur.col},${cur.row}`;
-    // Must be an empty stoppable cell 8-adjacent to any HQ cell
+    // Can stop on empty ground or climbable roof (not floor pads) adjacent to HQ
     if (
-      !occupied.has(curKey) &&
+      !hardImpassable.has(curKey) &&
+      !floorPadSet.has(curKey) &&
       hqCells.some(
         (hc) => Math.abs(hc.col - cur.col) <= 1 && Math.abs(hc.row - cur.row) <= 1
       )
@@ -177,7 +186,7 @@ export function validateHalfMap(preset: HalfMapPreset): {
       const nr = cur.row + dr;
       if (nc < 0 || nc >= GRID.cols || nr < 0 || nr >= 4) continue;
       const key = `${nc},${nr}`;
-      if (visited.has(key) || solidBlocked.has(key)) continue;
+      if (visited.has(key) || hardImpassable.has(key)) continue;
       visited.add(key);
       queue.push({ col: nc, row: nr });
     }
@@ -190,29 +199,157 @@ export function validateHalfMap(preset: HalfMapPreset): {
   return { valid: true };
 }
 
+export function getFacilityAtCell(
+  col: number,
+  row: number,
+  facilities: FacilityState[]
+): FacilityState | null {
+  for (const f of facilities) {
+    if (f.durability <= 0 && f.type !== 'hq') continue;
+    if (
+      col >= f.col &&
+      col < f.col + f.spanCols &&
+      row >= f.row &&
+      row < f.row + f.spanRows
+    ) {
+      return f;
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns the standing elevation Y of a cell:
+ * - 0 for empty ground or floor pads ('accel', 'jumppad')
+ * - f.height for climbable buildings ('block', 'tower') if revealed (or viewer omitted)
+ * - null if impassable ('hq', 'bumper', 'spike', or unrevealed solid)
+ */
+export function getCellSupportElevation(
+  col: number,
+  row: number,
+  facilities: FacilityState[],
+  viewer?: PlayerId
+): number | null {
+  const f = getFacilityAtCell(col, row, facilities);
+  if (!f) return 0;
+  if (f.durability <= 0 && f.type !== 'hq') return 0;
+  if (!f.blocksMovement) return 0;
+  if (f.climbable) {
+    if (viewer !== undefined && !f.revealedBy[viewer]) {
+      return null;
+    }
+    return f.height;
+  }
+  return null;
+}
+
+export function isFloorPadCell(
+  col: number,
+  row: number,
+  facilities: FacilityState[]
+): boolean {
+  const f = getFacilityAtCell(col, row, facilities);
+  return Boolean(f && f.durability > 0 && !f.blocksMovement);
+}
+
+/**
+ * Computes all grid cells currently inside `viewer`'s vision.
+ * Rule: Enemies/buildings are visible within each friendly unit's moveRange (+1 when on a building roof).
+ */
+export function computeVisionCells(
+  viewer: PlayerId,
+  units: UnitState[]
+): Set<string> {
+  const visible = new Set<string>();
+  for (const u of units) {
+    if (!u.alive || u.owner !== viewer) continue;
+    const range = u.moveRange + (u.y > 1.0 ? 1 : 0) + 0.35;
+    for (let r = 0; r < GRID.rows; r++) {
+      for (let c = 0; c < GRID.cols; c++) {
+        if (Math.hypot(c - u.col, r - u.row) <= range) {
+          visible.add(`${c},${r}`);
+        }
+      }
+    }
+  }
+  return visible;
+}
+
+export function isEnemyUnitVisible(
+  enemy: UnitState,
+  viewer: PlayerId,
+  visionCells: Set<string>
+): boolean {
+  if (!enemy.alive) return false;
+  if (enemy.owner === viewer) return true;
+  if (enemy.flying) return true;
+  return visionCells.has(`${enemy.col},${enemy.row}`);
+}
+
+/**
+ * Updates persistent building Fog-of-War (`revealedBy[viewer] = true` once seen)
+ * and returns current vision cell set + count of newly identified enemy facilities.
+ */
+export function updateFogOfWar(
+  viewer: PlayerId,
+  units: UnitState[],
+  facilities: FacilityState[]
+): { visionCells: Set<string>; newlyRevealed: number } {
+  const visionCells = computeVisionCells(viewer, units);
+  let newlyRevealed = 0;
+
+  for (const f of facilities) {
+    if (f.owner === viewer) {
+      f.revealedBy[viewer] = true;
+      continue;
+    }
+    if (f.revealedBy[viewer]) continue;
+    for (const c of getFacilityCells(f)) {
+      if (visionCells.has(`${c.col},${c.row}`)) {
+        f.revealedBy[viewer] = true;
+        newlyRevealed += 1;
+        break;
+      }
+    }
+  }
+
+  return { visionCells, newlyRevealed };
+}
+
+/**
+ * Dijkstra movement range with Building Rooftop Climbing:
+ * - Climbing up onto a building roof (`elevNext > elevCur + 0.3`) consumes +1 extra move distance (step cost = 2).
+ * - Moving across equal elevation or stepping down from a roof to ground costs 1.
+ * - Floor pads (`accel`, `jumppad`) can be traversed at ground level, but units cannot stop on them.
+ * - Unseen enemies outside vision do not leak via movement mask.
+ */
 export function computeReachableCells(
   unit: UnitState,
   allUnits: UnitState[],
   facilities: FacilityState[],
+  visionCells?: Set<string>,
   originCol = unit.col,
   originRow = unit.row
-): GridCoord[] {
+): ReachableCell[] {
+  const vSet = visionCells ?? computeVisionCells(unit.owner, allUnits);
   const blockedPass = new Set<string>();
   const occupiedStop = new Set<string>();
 
   for (const f of facilities) {
-    if (f.durability <= 0) continue;
-    for (const c of getFacilityCells(f)) {
-      const key = `${c.col},${c.row}`;
-      occupiedStop.add(key);
-      if (f.blocksMovement) {
-        blockedPass.add(key);
+    if (f.durability <= 0 && f.type !== 'hq') continue;
+    if (!f.blocksMovement) {
+      for (const c of getFacilityCells(f)) {
+        occupiedStop.add(`${c.col},${c.row}`);
       }
     }
   }
 
   for (const other of allUnits) {
     if (!other.alive || other.id === unit.id) continue;
+    const isVisible =
+      other.owner === unit.owner || isEnemyUnitVisible(other, unit.owner, vSet);
+    if (!isVisible) continue;
+
     const key = `${other.col},${other.row}`;
     occupiedStop.add(key);
     if (other.owner !== unit.owner) {
@@ -220,11 +357,21 @@ export function computeReachableCells(
     }
   }
 
-  const visited = new Map<string, number>();
-  const queue: { col: number; row: number; dist: number }[] = [
-    { col: originCol, row: originRow, dist: 0 },
+  const startElev =
+    getCellSupportElevation(originCol, originRow, facilities, unit.owner) ?? 0;
+
+  const bestCost = new Map<string, number>();
+  const climbedFlag = new Map<string, boolean>();
+  const elevMap = new Map<string, number>();
+
+  const startKey = `${originCol},${originRow}`;
+  bestCost.set(startKey, 0);
+  climbedFlag.set(startKey, startElev > 0.5);
+  elevMap.set(startKey, startElev);
+
+  const queue: { col: number; row: number; cost: number; elev: number }[] = [
+    { col: originCol, row: originRow, cost: 0, elev: startElev },
   ];
-  visited.set(`${originCol},${originRow}`, 0);
 
   const dirs = [
     [1, 0],
@@ -234,8 +381,11 @@ export function computeReachableCells(
   ];
 
   while (queue.length > 0) {
+    queue.sort((a, b) => a.cost - b.cost);
     const cur = queue.shift()!;
-    if (cur.dist >= unit.moveRange) continue;
+    const curKey = `${cur.col},${cur.row}`;
+    if ((bestCost.get(curKey) ?? Infinity) < cur.cost) continue;
+    if (cur.cost >= unit.moveRange) continue;
 
     for (const [dc, dr] of dirs) {
       const nc = cur.col + dc;
@@ -243,37 +393,41 @@ export function computeReachableCells(
       if (!isValidCell(nc, nr)) continue;
       const key = `${nc},${nr}`;
       if (blockedPass.has(key)) continue;
-      const nextDist = cur.dist + 1;
-      const prevDist = visited.get(key);
-      if (prevDist === undefined || nextDist < prevDist) {
-        visited.set(key, nextDist);
-        queue.push({ col: nc, row: nr, dist: nextDist });
+
+      const nextElev = getCellSupportElevation(nc, nr, facilities, unit.owner);
+      if (nextElev === null) continue;
+
+      // Climbing up onto a building consumes +1 additional movement distance (cost 2)!
+      const isStepUp = nextElev > cur.elev + 0.3;
+      const stepCost = isStepUp ? 2 : 1;
+      const nextCost = cur.cost + stepCost;
+      if (nextCost > unit.moveRange) continue;
+
+      const prevCost = bestCost.get(key);
+      if (prevCost === undefined || nextCost < prevCost) {
+        bestCost.set(key, nextCost);
+        elevMap.set(key, nextElev);
+        climbedFlag.set(key, nextElev > 0.5);
+        queue.push({ col: nc, row: nr, cost: nextCost, elev: nextElev });
       }
     }
   }
 
-  const result: GridCoord[] = [];
-  for (const key of visited.keys()) {
+  const result: ReachableCell[] = [];
+  for (const [key, cost] of bestCost.entries()) {
     if (!occupiedStop.has(key)) {
       const [c, r] = key.split(',').map(Number);
-      result.push({ col: c, row: r });
+      const elevation = elevMap.get(key) ?? 0;
+      result.push({
+        col: c,
+        row: r,
+        cost,
+        elevation,
+        isClimb: elevation > 0.5,
+      });
     }
   }
   return result;
-}
-
-export function getAdjacentEnemies(
-  col: number,
-  row: number,
-  friendlyOwner: PlayerId,
-  allUnits: UnitState[]
-): UnitState[] {
-  return allUnits.filter((u) => {
-    if (!u.alive || u.owner === friendlyOwner) return false;
-    const dc = Math.abs(u.col - col);
-    const dr = Math.abs(u.row - row);
-    return dc <= 1 && dr <= 1 && !(dc === 0 && dr === 0);
-  });
 }
 
 export function isCellAdjacentToFacility(
@@ -289,6 +443,160 @@ export function isCellAdjacentToFacility(
     }
   }
   return false;
+}
+
+/**
+ * 3D Line-of-Sight check for Sniper ranged attacks.
+ * Standing on a building roof (`fromY ~ 3.35..3.55`) lets Sniper shoot right over lower blocks/spikes!
+ */
+export function hasLineOfSight3D(
+  fromX: number,
+  fromY: number,
+  fromZ: number,
+  toX: number,
+  toY: number,
+  toZ: number,
+  facilities: FacilityState[],
+  ignoreIds: Set<string> = new Set(),
+  viewer?: PlayerId
+): boolean {
+  const samples = 24;
+  for (let i = 2; i <= samples - 2; i++) {
+    const t = i / samples;
+    const px = fromX + (toX - fromX) * t;
+    const py = fromY + (toY - fromY) * t;
+    const pz = fromZ + (toZ - fromZ) * t;
+
+    for (const f of facilities) {
+      if (f.durability <= 0 || ignoreIds.has(f.id)) continue;
+      const isKnown =
+        viewer === undefined || f.owner === viewer || f.revealedBy[viewer];
+      const blocks = isKnown ? f.blocksMovement : true;
+      const effHeight = isKnown ? f.height : 2.5;
+      if (!blocks) continue;
+      if (py >= effHeight - 0.08) continue;
+      const hw = f.width * 0.5 - 0.06;
+      const hd = f.depth * 0.5 - 0.06;
+      if (
+        px >= f.x - hw &&
+        px <= f.x + hw &&
+        pz >= f.z - hd &&
+        pz <= f.z + hd
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Computes all attackable enemy units & enemy HQ from `(fromCol, fromRow, fromElev)`:
+ * - Melee (`tank`, `power`, `tricker`): 8-adjacent visible targets.
+ * - Ranged (`sniper`): up to `attackRange` (4 on ground, 5 on rooftop!) with 3D line of sight.
+ */
+export function getAttackableTargets(
+  attacker: UnitState,
+  fromCol: number,
+  fromRow: number,
+  fromElev: number,
+  allUnits: UnitState[],
+  facilities: FacilityState[],
+  visionCells?: Set<string>
+): { units: UnitState[]; enemyHq: FacilityState | null } {
+  const vSet = visionCells ?? computeVisionCells(attacker.owner, allUnits);
+  const enemyHqCandidate =
+    facilities.find(
+      (f) =>
+        f.type === 'hq' &&
+        f.owner !== attacker.owner &&
+        f.durability > 0 &&
+        f.revealedBy[attacker.owner]
+    ) ?? null;
+
+  if (!attacker.isRanged) {
+    const units = allUnits.filter((u) => {
+      if (!u.alive || u.owner === attacker.owner) return false;
+      if (!isEnemyUnitVisible(u, attacker.owner, vSet)) return false;
+      const dc = Math.abs(u.col - fromCol);
+      const dr = Math.abs(u.row - fromRow);
+      if (!(dc <= 1 && dr <= 1 && !(dc === 0 && dr === 0))) return false;
+      return Math.abs(u.y - fromElev) <= 2.6;
+    });
+
+    const canHitHq =
+      enemyHqCandidate &&
+      isCellAdjacentToFacility(fromCol, fromRow, enemyHqCandidate)
+        ? enemyHqCandidate
+        : null;
+
+    return { units, enemyHq: canHitHq };
+  }
+
+  // Sniper Ranged Attack! (+1 range bonus when standing on a building roof)
+  const effRange = attacker.attackRange + (fromElev > 1.0 ? 1 : 0);
+  const attackerWorld = cellToWorld(fromCol, fromRow);
+  const eyeY = fromElev + 1.15;
+
+  const ownRoof =
+    fromElev > 0.5 ? getFacilityAtCell(fromCol, fromRow, facilities) : null;
+  const baseIgnore = new Set<string>();
+  if (ownRoof) baseIgnore.add(ownRoof.id);
+
+  const units = allUnits.filter((u) => {
+    if (!u.alive || u.owner === attacker.owner) return false;
+    if (!isEnemyUnitVisible(u, attacker.owner, vSet)) return false;
+    const dc = u.col - fromCol;
+    const dr = u.row - fromRow;
+    if (dc === 0 && dr === 0) return false;
+    if (Math.hypot(dc, dr) > effRange + 0.35) return false;
+
+    const ignore = new Set(baseIgnore);
+    const enemyRoof = u.y > 0.5 ? getFacilityAtCell(u.col, u.row, facilities) : null;
+    if (enemyRoof) ignore.add(enemyRoof.id);
+
+    return hasLineOfSight3D(
+      attackerWorld.x,
+      eyeY,
+      attackerWorld.z,
+      u.x,
+      u.y + 0.95,
+      u.z,
+      facilities,
+      ignore,
+      attacker.owner
+    );
+  });
+
+  let canSnipeHq: FacilityState | null = null;
+  if (enemyHqCandidate) {
+    const hqIgnore = new Set(baseIgnore);
+    hqIgnore.add(enemyHqCandidate.id);
+    for (const hc of getFacilityCells(enemyHqCandidate)) {
+      const dist = Math.hypot(hc.col - fromCol, hc.row - fromRow);
+      if (dist > 0.1 && dist <= effRange + 0.35) {
+        const hp = cellToWorld(hc.col, hc.row);
+        if (
+          hasLineOfSight3D(
+            attackerWorld.x,
+            eyeY,
+            attackerWorld.z,
+            hp.x,
+            2.1,
+            hp.z,
+            facilities,
+            hqIgnore,
+            attacker.owner
+          )
+        ) {
+          canSnipeHq = enemyHqCandidate;
+          break;
+        }
+      }
+    }
+  }
+
+  return { units, enemyHq: canSnipeHq };
 }
 
 export interface TurnPhysicsContext {
@@ -318,10 +626,34 @@ export class PhysicsWorld {
       targetEnemy.x - attacker.x,
       targetEnemy.z - attacker.z
     );
+
+    const gridDist = Math.hypot(
+      targetEnemy.col - attacker.col,
+      targetEnemy.row - attacker.row
+    );
+    const isLongShot = attacker.isRanged && gridDist > 1.5;
+
     if (!silentPreview) {
-      attacker.lungeTimer = 0.24;
-      attacker.lungeDirX = Math.sin(attacker.yaw);
-      attacker.lungeDirZ = Math.cos(attacker.yaw);
+      attacker.lungeTimer = isLongShot ? 0.16 : 0.24;
+      attacker.lungeDirX = Math.sin(attacker.yaw) * (isLongShot ? -0.35 : 1);
+      attacker.lungeDirZ = Math.cos(attacker.yaw) * (isLongShot ? -0.35 : 1);
+
+      if (attacker.isRanged) {
+        events.push({
+          kind: 'snipe_shot',
+          sourcePos: {
+            x: attacker.x,
+            y: attacker.y + 1.05,
+            z: attacker.z,
+          },
+          position: {
+            x: targetEnemy.x,
+            y: targetEnemy.y + targetEnemy.height * 0.6,
+            z: targetEnemy.z,
+          },
+          color: '#34d399',
+        });
+      }
     }
 
     // Apply target's knockbackResist (Tank = 0.34 -> barely knocked back!)
@@ -340,12 +672,15 @@ export class PhysicsWorld {
     targetEnemy.yaw = Math.atan2(-dirX, -dirZ);
 
     ctx.combo = 1;
-    const dmg = Math.round(spec.smashDamage * timing.damageMult);
+    const highGroundBonus = attacker.y > 1.0 && attacker.isRanged ? 1.12 : 1.0;
+    const dmg = Math.round(spec.smashDamage * timing.damageMult * highGroundBonus);
     this.applyDamage(targetEnemy, dmg, events, ctx, {
       kind: 'smash',
-      sourcePos: { x: attacker.x, y: 0.9, z: attacker.z },
+      sourcePos: { x: attacker.x, y: attacker.y + 0.9, z: attacker.z },
       label: silentPreview
         ? 'SMASH'
+        : isLongShot
+        ? `${timing.grade}! SNIPE`
         : targetEnemy.isAnchor
         ? `${timing.grade}! HEAVY`
         : `${timing.grade}!`,
@@ -358,7 +693,7 @@ export class PhysicsWorld {
   }
 
   /**
-   * Direct Smash attack against the opponent's 2x2 HQ Core!
+   * Direct Smash / Snipe attack against the opponent's 2x2 HQ Core!
    */
   public initiateDirectHqSmash(
     attacker: UnitState,
@@ -370,22 +705,37 @@ export class PhysicsWorld {
     const spec = UNIT_SPECS[attacker.type];
 
     attacker.yaw = Math.atan2(enemyHq.x - attacker.x, enemyHq.z - attacker.z);
-    attacker.lungeTimer = 0.28;
-    attacker.lungeDirX = Math.sin(attacker.yaw);
-    attacker.lungeDirZ = Math.cos(attacker.yaw);
+    attacker.lungeTimer = attacker.isRanged ? 0.18 : 0.28;
+    attacker.lungeDirX = Math.sin(attacker.yaw) * (attacker.isRanged ? -0.35 : 1);
+    attacker.lungeDirZ = Math.cos(attacker.yaw) * (attacker.isRanged ? -0.35 : 1);
+
+    enemyHq.revealedBy[1] = true;
+    enemyHq.revealedBy[2] = true;
+
+    if (attacker.isRanged) {
+      events.push({
+        kind: 'snipe_shot',
+        sourcePos: { x: attacker.x, y: attacker.y + 1.05, z: attacker.z },
+        position: { x: enemyHq.x, y: 2.2, z: enemyHq.z },
+        color: '#34d399',
+      });
+    }
 
     ctx.combo = 1;
-    const dmg = Math.round(spec.smashDamage * 1.65 * timing.damageMult);
+    const hqMult = attacker.isRanged ? 1.35 : 1.65;
+    const dmg = Math.round(spec.smashDamage * hqMult * timing.damageMult);
     enemyHq.durability = Math.max(0, enemyHq.durability - dmg);
     enemyHq.animTimer = 0.42;
 
     events.push({
       kind: 'hq_direct_smash',
       position: { x: enemyHq.x, y: 2.2, z: enemyHq.z },
-      sourcePos: { x: attacker.x, y: 0.9, z: attacker.z },
+      sourcePos: { x: attacker.x, y: attacker.y + 0.9, z: attacker.z },
       damage: dmg,
       combo: 1,
-      label: `${timing.grade}! CORE HIT`,
+      label: attacker.isRanged
+        ? `${timing.grade}! CORE SNIPE`
+        : `${timing.grade}! CORE HIT`,
       color: timing.color,
       shakeIntensity: timing.grade === 'PERFECT' ? 0.58 : 0.4,
       hitStopSec: 0.075,
@@ -471,7 +821,7 @@ export class PhysicsWorld {
           if (u.vy < -PHYSICS.minBounceDownSpeed) {
             const impactSpeed = -u.vy;
             const spec = UNIT_SPECS[u.type];
-            const rest = u.slamBounceBoost ? 0.80 : spec.restitution;
+            const rest = u.slamBounceBoost ? 0.8 : spec.restitution;
             const hadSlam = u.slamBounceBoost;
             u.slamBounceBoost = false;
             u.vy = impactSpeed * rest;
@@ -564,7 +914,7 @@ export class PhysicsWorld {
         }
       }
 
-      // 3. Snug Cuboid Facility Side & Top-Roof Collisions (including HQ Core Crash!)
+      // 3. Snug Cuboid Facility Side & Top-Roof Collisions (including HQ Core Crash & Tower!)
       for (let fi = facilities.length - 1; fi >= 0; fi--) {
         const f = facilities[fi];
         if (f.durability <= 0) continue;
@@ -587,7 +937,6 @@ export class PhysicsWorld {
         }
       }
 
-      // Remove destroyed non-HQ facilities (keep HQ at 0 durability briefly so victory triggers cleanly)
       for (let fi = facilities.length - 1; fi >= 0; fi--) {
         if (facilities[fi].durability <= 0 && facilities[fi].type !== 'hq') {
           facilities.splice(fi, 1);
@@ -685,6 +1034,11 @@ export class PhysicsWorld {
     return false;
   }
 
+  private revealFacility(f: FacilityState): void {
+    f.revealedBy[1] = true;
+    f.revealedBy[2] = true;
+  }
+
   private resolveUnitCuboidFacility(
     u: UnitState,
     prevY: number,
@@ -715,6 +1069,7 @@ export class PhysicsWorld {
         Math.abs(u.x - f.x) <= hw + u.radius * 0.15 &&
         Math.abs(u.z - f.z) <= hd + u.radius * 0.15
       ) {
+        this.revealFacility(f);
         u.panelCooldowns[cdKey] = 0.36;
         u.facilityTriggerCounts[cdKey] = trigCount + 1;
         f.animTimer = 0.35;
@@ -766,6 +1121,7 @@ export class PhysicsWorld {
         Math.abs(u.x - f.x) <= hw + u.radius * 0.2 &&
         Math.abs(u.z - f.z) <= hd + u.radius * 0.2
       ) {
+        this.revealFacility(f);
         u.panelCooldowns[cdKey] = 0.44;
         u.facilityTriggerCounts[cdKey] = trigCount + 1;
         f.animTimer = 0.4;
@@ -791,7 +1147,7 @@ export class PhysicsWorld {
       return;
     }
 
-    // Solid Grid-Flush Cuboids: 'hq', 'bumper', 'spike', 'block'
+    // Solid Grid-Flush Cuboids: 'hq', 'bumper', 'spike', 'block', 'tower'
     if (u.y > f.height + 0.02) {
       return;
     }
@@ -807,6 +1163,7 @@ export class PhysicsWorld {
     }
 
     if (overRoof && prevY >= f.height - 0.12 && u.vy <= 0) {
+      this.revealFacility(f);
       u.y = f.height;
       const impactDown = -u.vy;
 
@@ -827,7 +1184,7 @@ export class PhysicsWorld {
       }
 
       if (impactDown >= PHYSICS.minBounceDownSpeed) {
-        const rest = u.slamBounceBoost ? 0.80 : UNIT_SPECS[u.type].restitution;
+        const rest = u.slamBounceBoost ? 0.8 : UNIT_SPECS[u.type].restitution;
         u.slamBounceBoost = false;
         u.vy = impactDown * rest;
 
@@ -867,6 +1224,9 @@ export class PhysicsWorld {
 
     if (distSq >= u.radius * u.radius) return;
 
+    // Witnessing any side collision identifies what the building is!
+    this.revealFacility(f);
+
     const penLeft = Math.abs(u.x - minX);
     const penRight = Math.abs(maxX - u.x);
     const penTop = Math.abs(u.z - minZ);
@@ -898,7 +1258,6 @@ export class PhysicsWorld {
 
     const vn = u.vx * nx + u.vz * nz;
 
-    // Enemy Unit Slammed into Enemy HQ Core! ("本丸への巻き込み激突ダメージ")
     if (f.type === 'hq') {
       if (vn < 0) {
         const outSpd = Math.max(-vn * 0.88, 9.5 * u.knockbackResist);
@@ -983,7 +1342,7 @@ export class PhysicsWorld {
       return;
     }
 
-    if (f.type === 'block') {
+    if (f.type === 'block' || f.type === 'tower') {
       if (vn < 0) {
         u.vx -= 1.88 * vn * nx;
         u.vz -= 1.88 * vn * nz;
@@ -1029,6 +1388,7 @@ export class PhysicsWorld {
     if (u.panelCooldowns[cdKey]) return;
     u.panelCooldowns[cdKey] = 0.24;
     hq.animTimer = 0.45;
+    this.revealFacility(hq);
 
     ctx.combo += 1;
     const mult = getComboMultiplier(ctx.combo);
@@ -1037,7 +1397,6 @@ export class PhysicsWorld {
 
     hq.durability = Math.max(0, hq.durability - hqCrashDmg);
 
-    // Huge HQ Core Crash event!
     events.push({
       kind: 'hq_crash',
       position: { x: hq.x, y: 2.3, z: hq.z },
@@ -1146,25 +1505,26 @@ export class PhysicsWorld {
     fromY: number;
     fromZ: number;
     toX: number;
+    toY: number;
     toZ: number;
   }[] {
-    const hardBlocked = new Set<string>();
+    const occupiedCells = new Set<string>();
     const softFacilityCells = new Set<string>();
 
     for (const f of facilities) {
       if (f.durability <= 0 && f.type !== 'hq') continue;
       for (const c of getFacilityCells(f)) {
         const key = `${c.col},${c.row}`;
-        if (f.blocksMovement) {
-          hardBlocked.add(key);
-        } else {
+        if (!f.blocksMovement) {
           softFacilityCells.add(key);
+        } else if (!f.climbable) {
+          occupiedCells.add(key);
         }
       }
     }
     for (const u of units) {
       if (u.alive && !u.flying) {
-        hardBlocked.add(`${u.col},${u.row}`);
+        occupiedCells.add(`${u.col},${u.row}`);
       }
     }
 
@@ -1174,6 +1534,7 @@ export class PhysicsWorld {
       fromY: number;
       fromZ: number;
       toX: number;
+      toY: number;
       toZ: number;
     }[] = [];
 
@@ -1181,8 +1542,9 @@ export class PhysicsWorld {
       if (!u.alive) continue;
       if (!u.flying) {
         const pos = cellToWorld(u.col, u.row);
+        const standY = getCellSupportElevation(u.col, u.row, facilities) ?? 0;
         u.x = pos.x;
-        u.y = 0;
+        u.y = standY;
         u.z = pos.z;
         u.vx = 0;
         u.vy = 0;
@@ -1190,19 +1552,31 @@ export class PhysicsWorld {
         continue;
       }
 
-      const pickNearest = (avoidSoft: boolean): GridCoord | null => {
-        let best: GridCoord | null = null;
+      const pickNearest = (
+        avoidSoft: boolean,
+        allowClimbRoof: boolean
+      ): { col: number; row: number; elev: number } | null => {
+        let best: { col: number; row: number; elev: number } | null = null;
         let bestDistSq = Infinity;
         for (let r = 0; r < GRID.rows; r++) {
           for (let c = 0; c < GRID.cols; c++) {
             const key = `${c},${r}`;
-            if (hardBlocked.has(key)) continue;
+            if (occupiedCells.has(key)) continue;
             if (avoidSoft && softFacilityCells.has(key)) continue;
+
+            const elev = getCellSupportElevation(c, r, facilities);
+            if (elev === null) continue;
+            // Only settle on a rooftop if the unit actually came to rest near roof elevation!
+            if (elev > 0.5 && (!allowClimbRoof || u.y < elev - 0.55)) continue;
+
             const center = cellToWorld(c, r);
-            const dSq = (center.x - u.x) ** 2 + (center.z - u.z) ** 2;
+            const dSq =
+              (center.x - u.x) ** 2 +
+              (center.z - u.z) ** 2 +
+              (elev - u.y) ** 2 * 0.5;
             if (dSq < bestDistSq) {
               bestDistSq = dSq;
-              best = { col: c, row: r };
+              best = { col: c, row: r, elev };
             }
           }
         }
@@ -1210,14 +1584,25 @@ export class PhysicsWorld {
       };
 
       const chosen =
-        pickNearest(true) ?? pickNearest(false) ?? { col: u.col, row: u.row };
+        pickNearest(true, true) ??
+        pickNearest(false, true) ??
+        pickNearest(false, false) ?? {
+          col: u.col,
+          row: u.row,
+          elev: getCellSupportElevation(u.col, u.row, facilities) ?? 0,
+        };
+
       const fromX = u.x;
       const fromY = u.y;
       const fromZ = u.z;
 
       u.col = chosen.col;
       u.row = chosen.row;
-      hardBlocked.add(`${chosen.col},${chosen.row}`);
+      occupiedCells.add(`${chosen.col},${chosen.row}`);
+      if (chosen.elev > 0.5) {
+        const roofFac = getFacilityAtCell(chosen.col, chosen.row, facilities);
+        if (roofFac) this.revealFacility(roofFac);
+      }
 
       const snapped = cellToWorld(chosen.col, chosen.row);
       u.vx = 0;
@@ -1228,7 +1613,7 @@ export class PhysicsWorld {
 
       if (snapImmediate) {
         u.x = snapped.x;
-        u.y = 0;
+        u.y = chosen.elev;
         u.z = snapped.z;
       } else {
         glides.push({
@@ -1237,6 +1622,7 @@ export class PhysicsWorld {
           fromY,
           fromZ,
           toX: snapped.x,
+          toY: chosen.elev,
           toZ: snapped.z,
         });
       }
@@ -1276,7 +1662,6 @@ export class PhysicsWorld {
     let bestTargetDir: { x: number; z: number } | null = null;
     let bestScore = Infinity;
 
-    // Bias smart link toward Enemy HQ if within forward cone!
     const enemyHq = facilities.find(
       (f) => f.type === 'hq' && f.owner !== ctx.activePlayer && f.durability > 0
     );
@@ -1366,7 +1751,10 @@ export class PhysicsWorld {
               ? FOLLOW_ZONES.power.maxHeight
               : FOLLOW_ZONES.tank.maxHeight;
 
-          if (horizDist <= maxR + enemy.radius * 0.35 && enemy.y <= maxH) {
+          if (
+            horizDist <= maxR + enemy.radius * 0.35 &&
+            Math.abs(enemy.y - ally.y) <= maxH
+          ) {
             ally.followUpUsed = true;
             ctx.followUpsThisTurn += 1;
             ctx.combo += 1;
@@ -1387,14 +1775,17 @@ export class PhysicsWorld {
             const launchSpd = baseSpd * enemy.knockbackResist;
             enemy.vx = nx * launchSpd;
             enemy.vz = nz * launchSpd;
-            enemy.vy = Math.max(enemy.vy, (ally.type === 'power' ? 8.0 : 6.5) * (enemy.isAnchor ? 0.5 : 1));
+            enemy.vy = Math.max(
+              enemy.vy,
+              (ally.type === 'power' ? 8.0 : 6.5) * (enemy.isAnchor ? 0.5 : 1)
+            );
 
             const dmg = Math.round(
               UNIT_SPECS[ally.type].followDamage * getComboMultiplier(ctx.combo)
             );
             this.applyDamage(enemy, dmg, events, ctx, {
               kind: ally.type === 'power' ? 'follow_power' : 'follow_tank',
-              sourcePos: { x: ally.x, y: 0.85, z: ally.z },
+              sourcePos: { x: ally.x, y: ally.y + 0.85, z: ally.z },
               label: ally.type === 'power' ? 'LINK SMASH' : 'SHIELD BASH',
               color: ally.type === 'power' ? '#ef4444' : '#f59e0b',
               shakeIntensity: 0.4,
@@ -1404,7 +1795,7 @@ export class PhysicsWorld {
           }
         } else if (ally.type === 'sniper') {
           let inLaser = false;
-          if (enemy.y <= FOLLOW_ZONES.sniper.maxY) {
+          if (enemy.y <= ally.y + FOLLOW_ZONES.sniper.maxY) {
             const { lx, lz } = worldToLocalXZ(dx, dz, ally.yaw);
             if (
               lz >= ally.radius * 0.4 &&
@@ -1416,7 +1807,7 @@ export class PhysicsWorld {
           }
           const inCell =
             horizDist <= FOLLOW_ZONES.allyCellLinkRadius + enemy.radius * 0.3 &&
-            enemy.y <= ally.height + 0.4;
+            Math.abs(enemy.y - ally.y) <= ally.height + 0.6;
 
           if (inLaser || inCell) {
             ally.followUpUsed = true;
@@ -1435,7 +1826,7 @@ export class PhysicsWorld {
             );
             this.applyDamage(enemy, dmg, events, ctx, {
               kind: 'follow_sniper',
-              sourcePos: { x: ally.x, y: 0.95, z: ally.z },
+              sourcePos: { x: ally.x, y: ally.y + 0.95, z: ally.z },
               label: 'SNIPE LINK',
               color: '#34d399',
               shakeIntensity: 0.34,
@@ -1446,8 +1837,8 @@ export class PhysicsWorld {
         } else if (ally.type === 'tricker') {
           if (
             horizDist <= FOLLOW_ZONES.tricker.radius + enemy.radius * 0.35 &&
-            enemy.y >= FOLLOW_ZONES.tricker.minEnemyBottomY &&
-            enemy.y <= FOLLOW_ZONES.tricker.maxEnemyBottomY
+            enemy.y >= ally.y + FOLLOW_ZONES.tricker.minEnemyBottomY &&
+            enemy.y <= ally.y + FOLLOW_ZONES.tricker.maxEnemyBottomY
           ) {
             ally.followUpUsed = true;
             ctx.followUpsThisTurn += 1;
@@ -1474,7 +1865,7 @@ export class PhysicsWorld {
               kind: 'follow_tricker',
               sourcePos: {
                 x: ally.x,
-                y: FOLLOW_ZONES.tricker.ringCenterY,
+                y: ally.y + FOLLOW_ZONES.tricker.ringCenterY,
                 z: ally.z,
               },
               label: 'AERIAL LINK',
@@ -1488,7 +1879,8 @@ export class PhysicsWorld {
 
           if (
             horizDist <= FOLLOW_ZONES.allyCellLinkRadius + enemy.radius * 0.3 &&
-            enemy.y < FOLLOW_ZONES.tricker.minEnemyBottomY
+            enemy.y < ally.y + FOLLOW_ZONES.tricker.minEnemyBottomY &&
+            enemy.y >= ally.y - 0.5
           ) {
             ally.followUpUsed = true;
             ctx.followUpsThisTurn += 1;
@@ -1514,7 +1906,7 @@ export class PhysicsWorld {
             const dmg = Math.round(180 * getComboMultiplier(ctx.combo));
             this.applyDamage(enemy, dmg, events, ctx, {
               kind: 'follow_tricker',
-              sourcePos: { x: ally.x, y: 0.7, z: ally.z },
+              sourcePos: { x: ally.x, y: ally.y + 0.7, z: ally.z },
               label: 'LIFT LINK',
               color: '#38bdf8',
               shakeIntensity: 0.34,
@@ -1623,11 +2015,6 @@ export class PhysicsWorld {
     }
   }
 
-  /**
-   * Handles a flying unit crashing into a stationary teammate:
-   * - If stationaryUnit.isAnchor (TANK): ANCHOR STOP! Tank stays unmoved & catches/halts the flying teammate!
-   * - Otherwise: CHAIN SMASH launches the stationary teammate flying too!
-   */
   private resolveTeammateCrash(
     mover: UnitState,
     stationaryTeammate: UnitState,
@@ -1640,7 +2027,6 @@ export class PhysicsWorld {
     const maxC = GRID.halfBoard;
 
     if (stationaryTeammate.isAnchor) {
-      // Push mover cleanly outside minDist (radiusA + radiusB + 0.25) & halt its momentum!
       const safeSep = mover.radius + stationaryTeammate.radius + 0.32;
       mover.x = clamp(
         stationaryTeammate.x - nx * safeSep,
@@ -1655,7 +2041,7 @@ export class PhysicsWorld {
       mover.vx = 0;
       mover.vz = 0;
       mover.vy = 0;
-      mover.y = 0;
+      mover.y = stationaryTeammate.y;
 
       if (!mover.unitHitCooldowns[stationaryTeammate.id]) {
         mover.unitHitCooldowns[stationaryTeammate.id] = 0.5;
@@ -1784,6 +2170,7 @@ export class PhysicsWorld {
     attacker: UnitState,
     destCol: number,
     destRow: number,
+    destElev: number,
     targetEnemy: UnitState,
     aimYaw: number,
     allUnits: UnitState[],
@@ -1795,32 +2182,46 @@ export class PhysicsWorld {
     let hitNormal: Vec3 | null = null;
     let hitsEnemyHq = false;
 
-    const simUnits: UnitState[] = allUnits.map((u) => {
-      if (u.id === attacker.id) {
-        const p = cellToWorld(destCol, destRow);
+    const viewer = attacker.owner;
+    const vSet = computeVisionCells(viewer, allUnits);
+
+    // Fog-safe simulation: only include visible units and treat unrevealed enemy buildings as solid generic blocks!
+    const simUnits: UnitState[] = allUnits
+      .filter((u) => u.owner === viewer || isEnemyUnitVisible(u, viewer, vSet))
+      .map((u) => {
+        if (u.id === attacker.id) {
+          const p = cellToWorld(destCol, destRow);
+          return {
+            ...u,
+            col: destCol,
+            row: destRow,
+            x: p.x,
+            y: destElev,
+            z: p.z,
+            panelCooldowns: {},
+            facilityTriggerCounts: {},
+            unitHitCooldowns: {},
+          };
+        }
         return {
           ...u,
-          col: destCol,
-          row: destRow,
-          x: p.x,
-          y: 0,
-          z: p.z,
           panelCooldowns: {},
           facilityTriggerCounts: {},
           unitHitCooldowns: {},
         };
-      }
+      });
+
+    const simFacs: FacilityState[] = facilities.map((f) => {
+      const isKnown = f.owner === viewer || f.revealedBy[viewer];
       return {
-        ...u,
-        panelCooldowns: {},
-        facilityTriggerCounts: {},
-        unitHitCooldowns: {},
+        ...f,
+        type: isKnown ? f.type : 'block',
+        height: isKnown ? f.height : 2.5,
+        blocksMovement: isKnown ? f.blocksMovement : true,
+        durability: f.type === 'hq' || !isKnown ? 999999 : f.durability,
+        revealedBy: { 1: f.revealedBy[1], 2: f.revealedBy[2] },
       };
     });
-    const simFacs: FacilityState[] = facilities.map((f) => ({
-      ...f,
-      durability: f.type === 'hq' ? 999999 : f.durability,
-    }));
 
     const simAttacker = simUnits.find((u) => u.id === attacker.id);
     const simEnemy = simUnits.find((u) => u.id === targetEnemy.id);
