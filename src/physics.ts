@@ -1227,6 +1227,13 @@ export class PhysicsWorld {
             const hadSlam = u.slamBounceBoost;
             u.slamBounceBoost = false;
             u.vy = impactSpeed * rest;
+            const horizGrip = clamp(
+              0.72 + u.postImpactBounceBonus * 1.15,
+              0.58,
+              0.88
+            );
+            u.vx *= horizGrip;
+            u.vz *= horizGrip;
 
             if (
               impactSpeed >= PHYSICS.comboBounceDownSpeed &&
@@ -1536,6 +1543,7 @@ export class PhysicsWorld {
           const bLen = Math.hypot(blendX, blendZ) || 1;
           u.vx = (blendX / bLen) * targetSpeed;
           u.vz = (blendZ / bLen) * targetSpeed;
+          u.vy = Math.max(u.vy, u.isAnchor ? 3.8 : 6.4);
 
           ctx.combo += 1;
           const dmg = Math.round(35 * getComboMultiplier(ctx.combo));
@@ -1645,6 +1653,13 @@ export class PhysicsWorld {
         );
         u.slamBounceBoost = false;
         u.vy = impactDown * rest;
+        const roofGrip = clamp(
+          0.74 + u.postImpactBounceBonus * 1.15,
+          0.6,
+          0.89
+        );
+        u.vx *= roofGrip;
+        u.vz *= roofGrip;
 
         if (
           impactDown >= PHYSICS.comboBounceDownSpeed &&

@@ -111,6 +111,7 @@ export class Scene3D {
   private currentLookAt = new THREE.Vector3(0, 0.6, 0);
   private tpsTargetPos = new THREE.Vector3(0, 3, 10);
   private tpsTargetLook = new THREE.Vector3(0, 1.2, 0);
+  private tpsAttackerPos = new THREE.Vector3();
   private tpsEnemyPos = new THREE.Vector3();
   public cameraLocked = false;
 
@@ -599,6 +600,7 @@ export class Scene3D {
       this.camera.updateProjectionMatrix();
     }
 
+    this.tpsAttackerPos.set(attackerPos.x, attackerPos.y, attackerPos.z);
     this.tpsEnemyPos.set(targetPos.x, targetPos.y, targetPos.z);
 
     const baseDx = targetPos.x - attackerPos.x;
@@ -1724,6 +1726,18 @@ export class Scene3D {
 
   private updateTpsOcclusion(facilities: FacilityState[]): void {
     const cam = this.camera.position;
+    const camFwdX = this.currentLookAt.x - cam.x;
+    const camFwdZ = this.currentLookAt.z - cam.z;
+    const camFwdLen = Math.hypot(camFwdX, camFwdZ) || 1;
+    const fnx = camFwdX / camFwdLen;
+    const fnz = camFwdZ / camFwdLen;
+
+    const checkPoints = [this.tpsAttackerPos, this.tpsEnemyPos];
+    const distCamToAttacker = Math.hypot(
+      this.tpsAttackerPos.x - cam.x,
+      this.tpsAttackerPos.z - cam.z
+    );
+
     for (const f of facilities) {
       const fvis = this.facilityVisuals.get(f.id);
       if (!fvis) continue;
@@ -1731,32 +1745,82 @@ export class Scene3D {
 
       let occluding = false;
       const effHeight = fvis.shrouded ? 2.5 : f.height;
-      if (this.cameraMode === 'tps' && effHeight > 1.2) {
-        const sx = this.tpsEnemyPos.x - cam.x;
-        const sz = this.tpsEnemyPos.z - cam.z;
-        const segLen2 = sx * sx + sz * sz;
-        if (segLen2 > 0.01) {
-          let t = ((f.x - cam.x) * sx + (f.z - cam.z) * sz) / segLen2;
-          t = Math.max(0, Math.min(1, t));
-          const px = cam.x + sx * t;
-          const pz = cam.z + sz * t;
-          const reach = Math.max(f.width, f.depth) * 0.5 + 0.55;
-          const nearSeg = Math.hypot(f.x - px, f.z - pz) < reach;
-          const isTargetItself =
-            Math.hypot(f.x - this.tpsEnemyPos.x, f.z - this.tpsEnemyPos.z) < 0.5;
-          occluding = nearSeg && t < 0.94 && !isTargetItself;
+      if (this.cameraMode === 'tps' && effHeight > 1.0) {
+        const reach = Math.hypot(f.width * 0.5, f.depth * 0.5) + 0.55;
+
+        // Don't hide a rooftop that the attacker or target is currently standing on
+        const standingOnRoof = checkPoints.some(
+          (pt) =>
+            Math.abs(pt.x - f.x) <= f.width * 0.5 + 0.2 &&
+            Math.abs(pt.z - f.z) <= f.depth * 0.5 + 0.2 &&
+            pt.y >= effHeight - 0.35
+        );
+
+        if (!standingOnRoof) {
+          // 1. Check sightline segments from TPS camera -> attacker AND camera -> target enemy
+          for (const pt of checkPoints) {
+            const sx = pt.x - cam.x;
+            const sz = pt.z - cam.z;
+            const segLen2 = sx * sx + sz * sz;
+            if (segLen2 <= 0.01) continue;
+            const t = Math.max(
+              0,
+              Math.min(1, ((f.x - cam.x) * sx + (f.z - cam.z) * sz) / segLen2)
+            );
+            const px = cam.x + sx * t;
+            const pz = cam.z + sz * t;
+            const nearSeg = Math.hypot(f.x - px, f.z - pz) < reach;
+            const isPointItself = Math.hypot(f.x - pt.x, f.z - pt.z) < 0.5;
+            if (nearSeg && t < 0.96 && !isPointItself) {
+              occluding = true;
+              break;
+            }
+          }
+
+          // 2. Also fade tall foreground buildings intruding near the camera lens before the attacker
+          if (!occluding) {
+            const relX = f.x - cam.x;
+            const relZ = f.z - cam.z;
+            const along = relX * fnx + relZ * fnz;
+            const lateral = Math.abs(-relX * fnz + relZ * fnx);
+            if (
+              along > -0.8 &&
+              along < distCamToAttacker + 1.0 &&
+              lateral < reach + 1.15
+            ) {
+              occluding = true;
+            }
+          }
         }
       }
 
-      const targetOpacity = occluding ? 0.22 : 1;
       fvis.root.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        const mat = mesh.material as THREE.MeshStandardMaterial;
-        if (!mat || mat.type !== 'MeshStandardMaterial') return;
-        mat.transparent = occluding;
-        mat.opacity = targetOpacity;
-        mat.depthWrite = !occluding;
+        const anyObj = obj as THREE.Mesh | THREE.Line;
+        if (!anyObj.material) return;
+        const mats = Array.isArray(anyObj.material)
+          ? anyObj.material
+          : [anyObj.material];
+        for (const mat of mats) {
+          if (mat.userData.baseOpacity === undefined) {
+            mat.userData.baseOpacity = mat.opacity;
+            mat.userData.baseTransparent = mat.transparent;
+            mat.userData.baseDepthWrite = mat.depthWrite;
+          }
+          const baseOp = mat.userData.baseOpacity as number;
+          const baseTrans = mat.userData.baseTransparent as boolean;
+          const baseDw = mat.userData.baseDepthWrite as boolean;
+
+          const nextTrans = occluding ? true : baseTrans;
+          const nextOp = occluding ? Math.min(baseOp, 0.18) : baseOp;
+          const nextDw = occluding ? false : baseDw;
+
+          if (mat.transparent !== nextTrans) {
+            mat.transparent = nextTrans;
+            mat.needsUpdate = true;
+          }
+          mat.opacity = nextOp;
+          mat.depthWrite = nextDw;
+        }
       });
     }
   }

@@ -72,10 +72,10 @@ export function isValidCell(col: number, row: number): boolean {
 export const PHYSICS = {
   fixedDt: 1 / 60, // Deterministic fixed step shared identically by trajectory preview & live physics!
   gravity: -28.0,
-  groundFrictionExp: 2.35,
-  groundFrictionLinear: 4.8,
+  groundFrictionExp: 11.0, // High ground grip: units barely slide on the ground!
+  groundFrictionLinear: 28.0,
   airDragPerSec: 0.14,
-  stopSpeedThreshold: 0.25,
+  stopSpeedThreshold: 0.45,
   minBounceDownSpeed: 2.3,
   comboBounceDownSpeed: 4.5,
   maxTurnDurationSec: 10.5,
