@@ -7,9 +7,9 @@ export const ICONS = {
   cameraReset: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>`,
   resetMatch: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>`,
   trophy: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>`,
-  skip: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>`,
-  close: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
-  smash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
+  close: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+  smash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
+  wait: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>`,
 };
 
 export function getUnitSvg(type: UnitType): string {
@@ -36,25 +36,30 @@ export function getFacilitySvg(type: FacilityType): string {
   switch (type) {
     case 'bumper':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="8" y="9" width="28" height="26" rx="3" fill="#27272a" stroke="#52525b" stroke-width="1.6"/>
-        <rect x="8" y="28" width="28" height="7" rx="2" fill="#00ffa3"/>
+        <rect x="9" y="8" width="26" height="28" rx="2" fill="#27272a" stroke="#52525b" stroke-width="1.6"/>
+        <rect x="9" y="29" width="26" height="7" rx="1" fill="#00ffa3"/>
         <path d="M16 24l6-5 6 5" stroke="#00ffa3" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     case 'accel':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="7" y="7" width="30" height="30" rx="5" fill="rgba(250,204,21,0.14)" stroke="#facc15" stroke-width="1.6"/>
-        <path d="M15 29l7-6 7 6M15 21l7-6 7 6" stroke="#facc15" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="8" y="8" width="28" height="28" rx="3" fill="rgba(250,204,21,0.14)" stroke="#facc15" stroke-width="1.8"/>
+        <path d="M15 29l7-6 7 6M15 21l7-6 7 6" stroke="#facc15" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     case 'jumppad':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <ellipse cx="22" cy="31" rx="13" ry="5.5" fill="rgba(56,189,248,0.25)" stroke="#38bdf8" stroke-width="1.8"/>
-        <ellipse cx="22" cy="23" rx="9.5" ry="4" stroke="#7dd3fc" stroke-width="1.6" stroke-dasharray="3 2"/>
-        <path d="M22 25V10m-5 5l5-5 5 5" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="9" y="24" width="26" height="11" rx="2" fill="rgba(56,189,248,0.28)" stroke="#38bdf8" stroke-width="1.8"/>
+        <path d="M22 23V9m-5 5l5-5 5 5" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     case 'spike':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="12" y="12" width="20" height="20" rx="3" fill="rgba(239,68,68,0.35)" stroke="#ef4444" stroke-width="2"/>
-        <path d="M22 5l3 7h-6l3-7zm0 34l3-7h-6l3 7zM5 22l7-3v6l-7-3zm34 0l-7-3v6l7-3z" fill="#f87171"/>
+        <rect x="10" y="13" width="24" height="22" rx="2" fill="rgba(239,68,68,0.38)" stroke="#ef4444" stroke-width="2"/>
+        <path d="M16 13l3-6 3 6m4 0l3-6 3 6" stroke="#fca5a5" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>`;
+    case 'block':
+      return `<svg viewBox="0 0 44 44" fill="none">
+        <rect x="7" y="9" width="30" height="26" rx="2" fill="#334155" stroke="#94a3b8" stroke-width="1.8"/>
+        <line x1="22" y1="9" x2="22" y2="35" stroke="#64748b" stroke-width="1.4"/>
+        <line x1="7" y1="22" x2="37" y2="22" stroke="#64748b" stroke-width="1.4"/>
       </svg>`;
   }
 }

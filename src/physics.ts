@@ -12,6 +12,7 @@ import {
   GridCoord,
   PhysicsEvent,
   PlayerId,
+  TimingJudgement,
   TrajectoryResult,
   UnitState,
   Vec3,
@@ -28,15 +29,6 @@ export function normalizeAngleDiff(angle: number): number {
   return a;
 }
 
-export function clampAngleAround(
-  yaw: number,
-  centerYaw: number,
-  maxHalfAngle: number
-): number {
-  const diff = normalizeAngleDiff(yaw - centerYaw);
-  return centerYaw + clamp(diff, -maxHalfAngle, maxHalfAngle);
-}
-
 export function worldToLocalXZ(
   dx: number,
   dz: number,
@@ -50,40 +42,39 @@ export function worldToLocalXZ(
   };
 }
 
-export function localToWorldXZ(
-  lx: number,
-  lz: number,
-  yaw: number
-): { wx: number; wz: number } {
-  const c = Math.cos(yaw);
-  const s = Math.sin(yaw);
-  return {
-    wx: lx * c + lz * s,
-    wz: -lx * s + lz * c,
-  };
-}
-
 export function getComboMultiplier(combo: number): number {
   return 1 + Math.max(0, combo - 1) * 0.25;
 }
 
-/**
- * Computes all reachable 8x8 grid cells within unit.moveRange (4-way BFS).
- * Can pass through allies, cannot pass through enemies or solid facilities,
- * and can only stop on empty cells (or unit's own starting cell).
- */
+export function getFacilityCells(f: {
+  col: number;
+  row: number;
+  spanCols: number;
+  spanRows: number;
+}): GridCoord[] {
+  const out: GridCoord[] = [];
+  for (let dc = 0; dc < f.spanCols; dc++) {
+    for (let dr = 0; dr < f.spanRows; dr++) {
+      out.push({ col: f.col + dc, row: f.row + dr });
+    }
+  }
+  return out;
+}
+
 export function computeReachableCells(
   unit: UnitState,
   allUnits: UnitState[],
-  facilities: FacilityState[]
+  facilities: FacilityState[],
+  originCol = unit.col,
+  originRow = unit.row
 ): GridCoord[] {
   const blockedPass = new Set<string>();
   const occupiedStop = new Set<string>();
 
   for (const f of facilities) {
-    if (f.durability > 0) {
-      const key = `${f.col},${f.row}`;
-      // Never stop directly on top of any facility (including jump pads / accel panels)
+    if (f.durability <= 0) continue;
+    for (const c of getFacilityCells(f)) {
+      const key = `${c.col},${c.row}`;
       occupiedStop.add(key);
       if (f.blocksMovement) {
         blockedPass.add(key);
@@ -102,9 +93,9 @@ export function computeReachableCells(
 
   const visited = new Map<string, number>();
   const queue: { col: number; row: number; dist: number }[] = [
-    { col: unit.col, row: unit.row, dist: 0 },
+    { col: originCol, row: originRow, dist: 0 },
   ];
-  visited.set(`${unit.col},${unit.row}`, 0);
+  visited.set(`${originCol},${originRow}`, 0);
 
   const dirs = [
     [1, 0],
@@ -142,9 +133,6 @@ export function computeReachableCells(
   return result;
 }
 
-/**
- * Returns all living enemy units in the 8 cells surrounding (col, row).
- */
 export function getAdjacentEnemies(
   col: number,
   row: number,
@@ -155,7 +143,7 @@ export function getAdjacentEnemies(
     if (!u.alive || u.owner === friendlyOwner) return false;
     const dc = Math.abs(u.col - col);
     const dr = Math.abs(u.row - row);
-    return (dc <= 1 && dr <= 1) && !(dc === 0 && dr === 0);
+    return dc <= 1 && dr <= 1 && !(dc === 0 && dr === 0);
   });
 }
 
@@ -168,14 +156,13 @@ export interface TurnPhysicsContext {
 }
 
 export class PhysicsWorld {
-  /**
-   * Starts a Smash attack from attacker (already moved to dest cell) onto targetEnemy along aimYaw!
-   */
   public initiateSmash(
     attacker: UnitState,
     targetEnemy: UnitState,
     aimYaw: number,
-    ctx: TurnPhysicsContext
+    timing: TimingJudgement,
+    ctx: TurnPhysicsContext,
+    silentPreview = false
   ): PhysicsEvent[] {
     const events: PhysicsEvent[] = [];
     const spec = UNIT_SPECS[attacker.type];
@@ -187,28 +174,30 @@ export class PhysicsWorld {
       targetEnemy.x - attacker.x,
       targetEnemy.z - attacker.z
     );
-    attacker.lungeTimer = 0.22;
-    attacker.lungeDirX = Math.sin(attacker.yaw);
-    attacker.lungeDirZ = Math.cos(attacker.yaw);
+    if (!silentPreview) {
+      attacker.lungeTimer = 0.24;
+      attacker.lungeDirX = Math.sin(attacker.yaw);
+      attacker.lungeDirZ = Math.cos(attacker.yaw);
+    }
 
     const massScale = 1 / Math.pow(targetEnemy.mass, 0.45);
-    const hSpeed = spec.smashHorizontalSpeed * massScale;
+    const hSpeed = spec.smashHorizontalSpeed * massScale * timing.speedMult;
 
     targetEnemy.flying = true;
     targetEnemy.vx = dirX * hSpeed;
     targetEnemy.vz = dirZ * hSpeed;
-    targetEnemy.vy = spec.smashUpwardVy;
+    targetEnemy.vy = spec.smashUpwardVy * clamp(0.85 + (timing.speedMult - 1) * 0.5, 0.72, 1.25);
     targetEnemy.yaw = Math.atan2(-dirX, -dirZ);
 
     ctx.combo = 1;
-    const dmg = spec.smashDamage;
+    const dmg = Math.round(spec.smashDamage * timing.damageMult);
     this.applyDamage(targetEnemy, dmg, events, ctx, {
       kind: 'smash',
       sourcePos: { x: attacker.x, y: 0.9, z: attacker.z },
-      label: attacker.type === 'tricker' ? 'LIFT SMASH' : 'SMASH',
-      color: attacker.type === 'tricker' ? '#60a5fa' : '#fef08a',
-      shakeIntensity: attacker.type === 'power' ? 0.44 : 0.32,
-      hitStopSec: 0.06,
+      label: silentPreview ? 'SMASH' : `${timing.grade}!`,
+      color: timing.color,
+      shakeIntensity: timing.grade === 'PERFECT' ? 0.54 : 0.36,
+      hitStopSec: timing.grade === 'PERFECT' ? 0.075 : 0.055,
     });
 
     return events;
@@ -235,14 +224,16 @@ export class PhysicsWorld {
       }
     }
 
+    const prevYs = new Map<string, number>();
+
     for (let stepIdx = 0; stepIdx < PHYSICS.subSteps; stepIdx++) {
       ctx.turnElapsed += subDt;
       const overtimeFactor =
         ctx.turnElapsed > 8.0 ? 1 + (ctx.turnElapsed - 8.0) * 2.0 : 1;
 
-      // 1. Integrate ONLY flying units! Stationary units remain anchored at cell centers.
       for (const u of units) {
         if (!u.alive || !u.flying) continue;
+        prevYs.set(u.id, u.y);
 
         if (u.wallHitCooldown > 0) {
           u.wallHitCooldown = Math.max(0, u.wallHitCooldown - subDt);
@@ -259,8 +250,8 @@ export class PhysicsWorld {
           if (u.unitHitCooldowns[key] <= 0) delete u.unitHitCooldowns[key];
         }
 
-        const wasAirborne = u.y > 0.001 || Math.abs(u.vy) > 0.001;
-        if (wasAirborne) {
+        // Apply gravity whenever above ground (roof support is resolved right after in step 3)
+        if (u.y > 0.001 || Math.abs(u.vy) > 0.001) {
           u.vy += PHYSICS.gravity * subDt;
           const airDamp = Math.exp(-PHYSICS.airDragPerSec * overtimeFactor * subDt);
           u.vx *= airDamp;
@@ -271,7 +262,6 @@ export class PhysicsWorld {
         u.y += u.vy * subDt;
         u.z += u.vz * subDt;
 
-        // Ground contact & bounce (Y = 0)
         if (u.y <= 0) {
           u.y = 0;
           if (u.vy < -PHYSICS.minBounceDownSpeed) {
@@ -302,23 +292,7 @@ export class PhysicsWorld {
           } else {
             u.vy = 0;
             u.slamBounceBoost = false;
-            const hs = Math.hypot(u.vx, u.vz);
-            if (hs > 0) {
-              const expDamp = Math.exp(
-                -PHYSICS.groundFrictionExp * overtimeFactor * subDt
-              );
-              const nextHs =
-                hs * expDamp -
-                PHYSICS.groundFrictionLinear * overtimeFactor * subDt;
-              if (nextHs <= PHYSICS.stopSpeedThreshold) {
-                u.vx = 0;
-                u.vz = 0;
-              } else {
-                const scale = nextHs / hs;
-                u.vx *= scale;
-                u.vz *= scale;
-              }
-            }
+            this.applyHorizontalFriction(u, overtimeFactor, subDt);
           }
         }
       }
@@ -386,14 +360,25 @@ export class PhysicsWorld {
         }
       }
 
-      // 3. 1x1 Cell Facility collisions & triggers (on flying units)
+      // 3. Snug Cuboid Facility Side & Top-Roof Collisions
       for (let fi = facilities.length - 1; fi >= 0; fi--) {
         const f = facilities[fi];
         if (f.durability <= 0) continue;
 
         for (const u of units) {
           if (!u.alive || !u.flying) continue;
-          this.resolveUnitFacility(u, f, units, events, ctx);
+          const py = prevYs.get(u.id) ?? u.y;
+          this.resolveUnitCuboidFacility(
+            u,
+            py,
+            f,
+            facilities,
+            units,
+            overtimeFactor,
+            subDt,
+            events,
+            ctx
+          );
           if (f.durability <= 0) break;
         }
       }
@@ -404,26 +389,26 @@ export class PhysicsWorld {
         }
       }
 
-      // 4. Ally Link Attacks (flying enemy hits another cell's ally or their Link zone!)
+      // 4. Ally Follow-up / Link Zones
       this.checkAllyLinks(units, events, ctx);
 
-      // 5. Enemy-vs-Enemy collisions (flying enemy hits another enemy -> launches them too!)
-      //    & Solid push-out against stationary friendly units whose Link was already used
+      // 5. Enemy-vs-Enemy Chain Collisions & Friendly Solid Rebound
       this.resolveFlyingUnitCollisions(units, events, ctx);
     }
 
-    // Check if all flying units have settled
     let allSettled = true;
     if (ctx.turnElapsed >= PHYSICS.maxTurnDurationSec) {
       allSettled = true;
     } else {
       for (const u of units) {
         if (!u.alive || !u.flying) continue;
-        if (
-          u.y > 0.01 ||
-          Math.abs(u.vy) > 0.05 ||
-          Math.hypot(u.vx, u.vz) > 0.02
-        ) {
+        // Settled when horizontal velocity is 0 and vertical velocity is 0 (either on ground or resting on a roof)
+        if (Math.abs(u.vy) > 0.08 || Math.hypot(u.vx, u.vz) > 0.04) {
+          allSettled = false;
+          break;
+        }
+        // If resting in mid-air NOT supported by a cuboid roof, keep falling!
+        if (u.y > 0.02 && !this.isSupportedByRoof(u, facilities)) {
           allSettled = false;
           break;
         }
@@ -433,122 +418,91 @@ export class PhysicsWorld {
     return { events, allSettled };
   }
 
-  /**
-   * Assigns each knocked/flying unit to its nearest valid empty 8x8 grid cell
-   * (preferring cells free of all facilities, falling back if needed).
-   * If snapImmediate is true, snaps (x,y,z) immediately; otherwise returns start->target pairs for smooth glide!
-   */
-  public settleFlyingUnitsToGrid(
-    units: UnitState[],
-    facilities: FacilityState[],
-    snapImmediate = true
-  ): { unit: UnitState; fromX: number; fromZ: number; toX: number; toZ: number }[] {
-    const hardBlocked = new Set<string>();
-    const softFacilityCells = new Set<string>();
-
-    for (const f of facilities) {
-      if (f.durability <= 0) continue;
-      const key = `${f.col},${f.row}`;
-      if (f.blocksMovement) {
-        hardBlocked.add(key);
-      } else {
-        softFacilityCells.add(key);
-      }
-    }
-    for (const u of units) {
-      if (u.alive && !u.flying) {
-        hardBlocked.add(`${u.col},${u.row}`);
-      }
-    }
-
-    const glides: {
-      unit: UnitState;
-      fromX: number;
-      fromZ: number;
-      toX: number;
-      toZ: number;
-    }[] = [];
-
-    for (const u of units) {
-      if (!u.alive) continue;
-      if (!u.flying) {
-        const pos = cellToWorld(u.col, u.row);
-        u.x = pos.x;
-        u.y = 0;
-        u.z = pos.z;
-        u.vx = 0;
-        u.vy = 0;
-        u.vz = 0;
-        continue;
-      }
-
-      const pickNearest = (avoidSoftFacilities: boolean): GridCoord | null => {
-        let best: GridCoord | null = null;
-        let bestDistSq = Infinity;
-        for (let r = 0; r < GRID.rows; r++) {
-          for (let c = 0; c < GRID.cols; c++) {
-            const key = `${c},${r}`;
-            if (hardBlocked.has(key)) continue;
-            if (avoidSoftFacilities && softFacilityCells.has(key)) continue;
-            const center = cellToWorld(c, r);
-            const dSq = (center.x - u.x) ** 2 + (center.z - u.z) ** 2;
-            if (dSq < bestDistSq) {
-              bestDistSq = dSq;
-              best = { col: c, row: r };
-            }
-          }
-        }
-        return best;
-      };
-
-      const chosen = pickNearest(true) ?? pickNearest(false) ?? { col: u.col, row: u.row };
-      const fromX = u.x;
-      const fromZ = u.z;
-
-      u.col = chosen.col;
-      u.row = chosen.row;
-      hardBlocked.add(`${chosen.col},${chosen.row}`);
-
-      const snapped = cellToWorld(chosen.col, chosen.row);
-      u.y = 0;
+  private applyHorizontalFriction(
+    u: UnitState,
+    overtimeFactor: number,
+    subDt: number
+  ): void {
+    const hs = Math.hypot(u.vx, u.vz);
+    if (hs <= 0) return;
+    const expDamp = Math.exp(-PHYSICS.groundFrictionExp * overtimeFactor * subDt);
+    const nextHs =
+      hs * expDamp - PHYSICS.groundFrictionLinear * overtimeFactor * subDt;
+    if (nextHs <= PHYSICS.stopSpeedThreshold) {
       u.vx = 0;
-      u.vy = 0;
       u.vz = 0;
-      u.flying = false;
-      u.slamBounceBoost = false;
-
-      if (snapImmediate) {
-        u.x = snapped.x;
-        u.z = snapped.z;
-      } else {
-        glides.push({
-          unit: u,
-          fromX,
-          fromZ,
-          toX: snapped.x,
-          toZ: snapped.z,
-        });
-      }
+    } else {
+      const scale = nextHs / hs;
+      u.vx *= scale;
+      u.vz *= scale;
     }
-
-    return glides;
   }
 
-  private resolveUnitFacility(
+  private isSupportedByRoof(u: UnitState, facilities: FacilityState[]): boolean {
+    for (const f of facilities) {
+      if (f.durability <= 0 || !f.blocksMovement) continue;
+      if (Math.abs(u.y - f.height) > 0.08) continue;
+      const hw = f.width * 0.5 + u.radius * 0.25;
+      const hd = f.depth * 0.5 + u.radius * 0.25;
+      if (
+        u.x >= f.x - hw &&
+        u.x <= f.x + hw &&
+        u.z >= f.z - hd &&
+        u.z <= f.z + hd
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasAdjacentSolidCuboidAt(
+    worldX: number,
+    worldZ: number,
+    minHeight: number,
+    ignoreId: string,
+    facilities: FacilityState[]
+  ): boolean {
+    for (const other of facilities) {
+      if (other.id === ignoreId || other.durability <= 0 || !other.blocksMovement) {
+        continue;
+      }
+      if (other.height <= minHeight) continue;
+      const hw = other.width * 0.5 + 0.05;
+      const hd = other.depth * 0.5 + 0.05;
+      if (
+        worldX >= other.x - hw &&
+        worldX <= other.x + hw &&
+        worldZ >= other.z - hd &&
+        worldZ <= other.z + hd
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private resolveUnitCuboidFacility(
     u: UnitState,
+    prevY: number,
     f: FacilityState,
+    allFacilities: FacilityState[],
     allUnits: UnitState[],
+    overtimeFactor: number,
+    subDt: number,
     events: PhysicsEvent[],
     ctx: TurnPhysicsContext
   ): void {
     const cdKey = `fac_${f.id}`;
-    const cellHalf = GRID.cellSize * 0.46;
     const trigCount = u.facilityTriggerCounts[cdKey] ?? 0;
+    const hw = f.width * 0.5;
+    const hd = f.depth * 0.5;
 
+    // Low non-blocking cuboid pads: Accel & JumpPad
     if (f.type === 'accel') {
       const hs = Math.hypot(u.vx, u.vz);
       if (
-        u.y > 0.65 ||
+        u.y > f.height + 0.4 ||
         u.panelCooldowns[cdKey] ||
         trigCount >= 3 ||
         hs <= PHYSICS.stopSpeedThreshold
@@ -556,8 +510,8 @@ export class PhysicsWorld {
         return;
       }
       if (
-        Math.abs(u.x - f.x) <= cellHalf + u.radius * 0.25 &&
-        Math.abs(u.z - f.z) <= cellHalf + u.radius * 0.25
+        Math.abs(u.x - f.x) <= hw + u.radius * 0.15 &&
+        Math.abs(u.z - f.z) <= hd + u.radius * 0.15
       ) {
         u.panelCooldowns[cdKey] = 0.36;
         u.facilityTriggerCounts[cdKey] = trigCount + 1;
@@ -587,7 +541,7 @@ export class PhysicsWorld {
           u.vz *= 0.28;
           events.push({
             kind: 'accel',
-            position: { x: f.x, y: 0.4, z: f.z },
+            position: { x: f.x, y: f.height + 0.3, z: f.z },
             label: 'BRAKE',
             color: '#94a3b8',
           });
@@ -597,15 +551,23 @@ export class PhysicsWorld {
     }
 
     if (f.type === 'jumppad') {
-      if (u.y > 0.78 || u.vy > 4.5 || u.panelCooldowns[cdKey] || trigCount >= 3) {
+      if (
+        u.y > f.height + 0.42 ||
+        u.vy > 4.5 ||
+        u.panelCooldowns[cdKey] ||
+        trigCount >= 3
+      ) {
         return;
       }
-      const dist = Math.hypot(u.x - f.x, u.z - f.z);
-      if (dist <= GRID.cellSize * 0.45 + u.radius * 0.35) {
+      if (
+        Math.abs(u.x - f.x) <= hw + u.radius * 0.2 &&
+        Math.abs(u.z - f.z) <= hd + u.radius * 0.2
+      ) {
         u.panelCooldowns[cdKey] = 0.44;
         u.facilityTriggerCounts[cdKey] = trigCount + 1;
         f.animTimer = 0.4;
-        u.vy = 17.2;
+        u.y = Math.max(u.y, f.height);
+        u.vy = 18.2;
         const hs = Math.hypot(u.vx, u.vz);
         if (hs < 8.5) {
           const nx = hs > 0.15 ? u.vx / hs : Math.sin(f.yaw);
@@ -625,72 +587,121 @@ export class PhysicsWorld {
       return;
     }
 
-    // Solid height-aware 1-cell facilities: 'bumper' and 'spike'
-    if (u.y >= f.height) {
-      return; // Vaulted cleanly over!
+    // Solid Grid-Flush Cuboids: 'bumper', 'spike', 'block'
+    if (u.y > f.height + 0.02) {
+      return; // Cleanly flying above this cuboid!
     }
 
-    const halfW =
-      f.type === 'bumper' ? GRID.cellSize * 0.46 : GRID.cellSize * 0.43;
-    const halfD =
-      f.type === 'bumper' ? GRID.cellSize * 0.18 : GRID.cellSize * 0.43;
+    // Case 1: Top Roof Collision / Landing ("施設（直方体）の上面への衝突")
+    const overRoof =
+      u.x >= f.x - hw - u.radius * 0.25 &&
+      u.x <= f.x + hw + u.radius * 0.25 &&
+      u.z >= f.z - hd - u.radius * 0.25 &&
+      u.z <= f.z + hd + u.radius * 0.25;
 
-    const { lx, lz } = worldToLocalXZ(u.x - f.x, u.z - f.z, f.yaw);
-    const cx = clamp(lx, -halfW, halfW);
-    const cz = clamp(lz, -halfD, halfD);
-    const dlx = lx - cx;
-    const dlz = lz - cz;
-    const distSq = dlx * dlx + dlz * dlz;
+    // Just bounced off / resting on this roof (vy > 0): never fall through to side-wall resolution
+    if (overRoof && prevY >= f.height - 0.12 && u.vy > 0) {
+      return;
+    }
+
+    if (overRoof && prevY >= f.height - 0.12 && u.vy <= 0) {
+      u.y = f.height;
+      const impactDown = -u.vy;
+
+      if (f.type === 'spike') {
+        u.vy = Math.max(impactDown * 0.72, 8.8);
+        this.triggerSpikeHit(u, f, allUnits, events, ctx, cdKey);
+        return;
+      }
+
+      if (impactDown >= PHYSICS.minBounceDownSpeed) {
+        const rest = u.slamBounceBoost ? 0.80 : UNIT_SPECS[u.type].restitution;
+        u.slamBounceBoost = false;
+        u.vy = impactDown * rest;
+
+        if (
+          impactDown >= PHYSICS.comboBounceDownSpeed &&
+          u.groundBounceCooldown <= 0
+        ) {
+          u.groundBounceCooldown = 0.14;
+          ctx.combo += 1;
+          const dmg = Math.round(45 * getComboMultiplier(ctx.combo));
+          this.applyDamage(u, dmg, events, ctx, {
+            kind: 'roof_bounce',
+            label: 'ROOF BOUNCE',
+            color: '#93c5fd',
+            shakeIntensity: 0.18,
+            position: { x: u.x, y: f.height + 0.2, z: u.z },
+          });
+        }
+      } else {
+        u.vy = 0;
+        this.applyHorizontalFriction(u, overtimeFactor, subDt);
+      }
+      return;
+    }
+
+    // Case 2: Vertical Side Wall Collision ("高い施設は空中で側面衝突して反射")
+    const minX = f.x - hw;
+    const maxX = f.x + hw;
+    const minZ = f.z - hd;
+    const maxZ = f.z + hd;
+
+    const cx = clamp(u.x, minX, maxX);
+    const cz = clamp(u.z, minZ, maxZ);
+    const dx = u.x - cx;
+    const dz = u.z - cz;
+    const distSq = dx * dx + dz * dz;
 
     if (distSq >= u.radius * u.radius) return;
 
-    let nlx = 0;
-    let nlz = 1;
-    let resolvedLx = lx;
-    let resolvedLz = lz;
+    // Determine axis-aligned outward face normal, suppressing internal seams between touching cuboids!
+    const penLeft = Math.abs(u.x - minX);
+    const penRight = Math.abs(maxX - u.x);
+    const penTop = Math.abs(u.z - minZ);
+    const penBottom = Math.abs(maxZ - u.z);
 
-    if (distSq > 1e-6) {
-      const dist = Math.sqrt(distSq);
-      nlx = dlx / dist;
-      nlz = dlz / dist;
-      resolvedLx = cx + nlx * (u.radius + 0.01);
-      resolvedLz = cz + nlz * (u.radius + 0.01);
-    } else {
-      const penX = halfW - Math.abs(lx);
-      const penZ = halfD - Math.abs(lz);
-      if (penX < penZ) {
-        nlx = lx >= 0 ? 1 : -1;
-        nlz = 0;
-        resolvedLx = nlx * (halfW + u.radius + 0.01);
-      } else {
-        nlx = 0;
-        nlz = lz >= 0 ? 1 : -1;
-        resolvedLz = nlz * (halfD + u.radius + 0.01);
+    const candidates: { nx: number; nz: number; pen: number; targetX: number; targetZ: number }[] = [
+      { nx: -1, nz: 0, pen: penLeft, targetX: minX - u.radius - 0.008, targetZ: u.z },
+      { nx: 1, nz: 0, pen: penRight, targetX: maxX + u.radius + 0.008, targetZ: u.z },
+      { nx: 0, nz: -1, pen: penTop, targetX: u.x, targetZ: minZ - u.radius - 0.008 },
+      { nx: 0, nz: 1, pen: penBottom, targetX: u.x, targetZ: maxZ + u.radius + 0.008 },
+    ];
+    candidates.sort((a, b) => a.pen - b.pen);
+
+    let chosen = candidates[0];
+    for (const c of candidates) {
+      const probeX = cx + c.nx * 0.35;
+      const probeZ = cz + c.nz * 0.35;
+      if (!this.hasAdjacentSolidCuboidAt(probeX, probeZ, u.y + 0.08, f.id, allFacilities)) {
+        chosen = c;
+        break;
       }
     }
 
-    const resolvedWorld = localToWorldXZ(resolvedLx, resolvedLz, f.yaw);
+    const nx = chosen.nx;
+    const nz = chosen.nz;
     const maxC = GRID.halfBoard - u.radius;
-    u.x = clamp(f.x + resolvedWorld.wx, -maxC, maxC);
-    u.z = clamp(f.z + resolvedWorld.wz, -maxC, maxC);
+    u.x = clamp(chosen.targetX, -maxC, maxC);
+    u.z = clamp(chosen.targetZ, -maxC, maxC);
 
-    const localVel = worldToLocalXZ(u.vx, u.vz, f.yaw);
-    let lvx = localVel.lx;
-    let lvz = localVel.lz;
+    const vn = u.vx * nx + u.vz * nz;
 
     if (f.type === 'bumper') {
       f.animTimer = 0.28;
-      if (nlz > 0.52) {
-        if (trigCount < 3) {
-          lvz = Math.max(Math.abs(lvz) * 1.68, 20.5);
-          lvx *= 1.05;
-        } else {
-          lvz = Math.abs(lvz) * 0.85;
-        }
+      const fwdX = Math.sin(f.yaw);
+      const fwdZ = Math.cos(f.yaw);
+      const faceDot = nx * fwdX + nz * fwdZ;
+
+      if (faceDot > 0.65) {
+        // Bright Neon Front Face -> Hyper Rebound!
+        const tangX = u.vx - vn * nx;
+        const tangZ = u.vz - vn * nz;
+        const outNormalSpd =
+          trigCount < 3 ? Math.max(Math.abs(vn) * 1.65, 20.5) : Math.abs(vn) * 0.85;
+        u.vx = tangX * 1.04 + nx * outNormalSpd;
+        u.vz = tangZ * 1.04 + nz * outNormalSpd;
         if (u.y > 0.15) u.vy = Math.max(u.vy, 2.8);
-        const wVel = localToWorldXZ(lvx, lvz, f.yaw);
-        u.vx = wVel.wx;
-        u.vz = wVel.wz;
 
         if (!u.panelCooldowns[cdKey] && trigCount < 3) {
           u.panelCooldowns[cdKey] = 0.14;
@@ -703,115 +714,252 @@ export class PhysicsWorld {
             color: '#00ffa3',
             shakeIntensity: 0.28,
             hitStopSec: 0.04,
+            position: { x: cx, y: u.y + u.height * 0.5, z: cz },
           });
         }
-      } else if (nlz < -0.52) {
-        lvx *= 0.08;
-        lvz = -0.3;
-        u.vy = Math.min(u.vy, 0) * 0.2;
-        const wVel = localToWorldXZ(lvx, lvz, f.yaw);
-        u.vx = wVel.wx;
-        u.vz = wVel.wz;
+      } else if (faceDot < -0.65) {
+        // Dark Absorber Back Face -> Deadens momentum!
+        u.vx = nx * 0.35 + (u.vx - vn * nx) * 0.08;
+        u.vz = nz * 0.35 + (u.vz - vn * nz) * 0.08;
+        u.vy = Math.min(u.vy, 0) * 0.22;
 
         if (!u.panelCooldowns[cdKey]) {
           u.panelCooldowns[cdKey] = 0.2;
           events.push({
             kind: 'bumper_back',
-            position: { x: u.x, y: u.y + 0.8, z: u.z },
+            position: { x: cx, y: u.y + 0.8, z: cz },
             label: 'ABSORB',
             color: '#71717a',
           });
         }
-      } else {
-        const vn = lvx * nlx + lvz * nlz;
-        if (vn < 0) {
-          lvx -= 1.8 * vn * nlx;
-          lvz -= 1.8 * vn * nlz;
-          const wVel = localToWorldXZ(lvx, lvz, f.yaw);
-          u.vx = wVel.wx;
-          u.vz = wVel.wz;
+      } else if (vn < 0) {
+        // Side faces of bumper cuboid
+        u.vx -= 1.85 * vn * nx;
+        u.vz -= 1.85 * vn * nz;
+        if (!u.panelCooldowns[cdKey] && Math.hypot(u.vx, u.vz) > 2.2) {
+          u.panelCooldowns[cdKey] = 0.14;
+          ctx.combo += 1;
+          const dmg = Math.round(45 * getComboMultiplier(ctx.combo));
+          this.applyDamage(u, dmg, events, ctx, {
+            kind: 'block_bounce',
+            label: 'WALL',
+            color: '#94a3b8',
+            shakeIntensity: 0.18,
+          });
+        }
+      }
+      return;
+    }
+
+    if (f.type === 'block') {
+      if (vn < 0) {
+        u.vx -= 1.88 * vn * nx;
+        u.vz -= 1.88 * vn * nz;
+        f.animTimer = 0.2;
+        if (!u.panelCooldowns[cdKey] && Math.hypot(u.vx, u.vz) > 2.2) {
+          u.panelCooldowns[cdKey] = 0.14;
+          ctx.combo += 1;
+          const dmg = Math.round(50 * getComboMultiplier(ctx.combo));
+          this.applyDamage(u, dmg, events, ctx, {
+            kind: 'block_bounce',
+            label: u.y > 0.8 ? 'AIR REFLECT' : 'BUILDING HIT',
+            color: '#cbd5e1',
+            shakeIntensity: 0.22,
+            hitStopSec: 0.035,
+            position: { x: cx, y: u.y + u.height * 0.5, z: cz },
+          });
         }
       }
       return;
     }
 
     if (f.type === 'spike') {
-      const vn = lvx * nlx + lvz * nlz;
       if (vn < 0) {
-        const outSpeed = Math.max(-vn * 1.08, 12.0);
-        const tx = lvx - vn * nlx;
-        const tz = lvz - vn * nlz;
-        lvx = tx + nlx * outSpeed;
-        lvz = tz + nlz * outSpeed;
-        const wVel = localToWorldXZ(lvx, lvz, f.yaw);
-        u.vx = wVel.wx;
-        u.vz = wVel.wz;
+        const outSpd = Math.max(-vn * 1.08, 12.0);
+        const tx = u.vx - vn * nx;
+        const tz = u.vz - vn * nz;
+        u.vx = tx + nx * outSpd;
+        u.vz = tz + nz * outSpd;
         u.vy = Math.max(u.vy, 3.8);
       }
+      this.triggerSpikeHit(u, f, allUnits, events, ctx, cdKey);
+    }
+  }
 
-      if (u.panelCooldowns[cdKey]) return;
-      u.panelCooldowns[cdKey] = 0.18;
-      f.animTimer = 0.35;
-      f.durability -= 1;
+  private triggerSpikeHit(
+    u: UnitState,
+    f: FacilityState,
+    allUnits: UnitState[],
+    events: PhysicsEvent[],
+    ctx: TurnPhysicsContext,
+    cdKey: string
+  ): void {
+    if (u.panelCooldowns[cdKey]) return;
+    u.panelCooldowns[cdKey] = 0.18;
+    f.animTimer = 0.35;
+    f.durability -= 1;
 
-      ctx.combo += 1;
-      const dmg = Math.round(145 * getComboMultiplier(ctx.combo));
-      this.applyDamage(u, dmg, events, ctx, {
-        kind: 'spike_hit',
-        label: 'SPIKE',
-        color: '#ef4444',
-        shakeIntensity: 0.28,
-        hitStopSec: 0.045,
-        spikeKo: true,
+    ctx.combo += 1;
+    const dmg = Math.round(145 * getComboMultiplier(ctx.combo));
+    this.applyDamage(u, dmg, events, ctx, {
+      kind: 'spike_hit',
+      label: 'SPIKE',
+      color: '#ef4444',
+      shakeIntensity: 0.28,
+      hitStopSec: 0.045,
+      spikeKo: true,
+    });
+
+    if (f.durability <= 0) {
+      events.push({
+        kind: 'spike_explode',
+        position: { x: f.x, y: 1.2, z: f.z },
+        label: 'EXPLODE',
+        color: '#f97316',
+        shakeIntensity: 0.52,
+        hitStopSec: 0.065,
       });
 
-      if (f.durability <= 0) {
-        events.push({
-          kind: 'spike_explode',
-          position: { x: f.x, y: 1.1, z: f.z },
-          label: 'EXPLODE',
-          color: '#f97316',
-          shakeIntensity: 0.52,
-          hitStopSec: 0.065,
-        });
-
-        const blastRadius = GRID.cellSize * 1.65; // Covers surrounding 3x3 cells
-        for (const target of allUnits) {
-          if (!target.alive || target.y > 4.2) continue;
-          const bdx = target.x - f.x;
-          const bdz = target.z - f.z;
-          const bDist = Math.hypot(bdx, bdz);
-          if (bDist <= blastRadius) {
-            const nx = bDist > 1e-3 ? bdx / bDist : 1;
-            const nz = bDist > 1e-3 ? bdz / bDist : 0;
-            if (target.owner !== ctx.activePlayer) {
-              target.flying = true;
-              ctx.combo += 1;
-              const blastDmg = Math.round(220 * getComboMultiplier(ctx.combo));
-              target.vx = nx * (17.5 / Math.sqrt(target.mass));
-              target.vz = nz * (17.5 / Math.sqrt(target.mass));
-              target.vy = Math.max(target.vy, 11.5);
-              this.applyDamage(target, blastDmg, events, ctx, {
-                kind: 'spike_explode',
-                label: 'BLAST',
-                color: '#fb923c',
-                spikeKo: true,
-              });
-            } else {
-              // Non-lethal blast damage to adjacent allies (stays anchored on cell)
-              const allyBlast = Math.min(70, Math.max(0, target.hp - 1));
-              if (allyBlast > 0) target.hp -= allyBlast;
-            }
+      const blastRadius = GRID.cellSize * 1.65;
+      for (const target of allUnits) {
+        if (!target.alive || target.y > 4.2) continue;
+        const bdx = target.x - f.x;
+        const bdz = target.z - f.z;
+        const bDist = Math.hypot(bdx, bdz);
+        if (bDist <= blastRadius) {
+          const bnx = bDist > 1e-3 ? bdx / bDist : 1;
+          const bnz = bDist > 1e-3 ? bdz / bDist : 0;
+          if (target.owner !== ctx.activePlayer) {
+            target.flying = true;
+            ctx.combo += 1;
+            const blastDmg = Math.round(220 * getComboMultiplier(ctx.combo));
+            target.vx = bnx * (17.5 / Math.sqrt(target.mass));
+            target.vz = bnz * (17.5 / Math.sqrt(target.mass));
+            target.vy = Math.max(target.vy, 11.5);
+            this.applyDamage(target, blastDmg, events, ctx, {
+              kind: 'spike_explode',
+              label: 'BLAST',
+              color: '#fb923c',
+              spikeKo: true,
+            });
+          } else {
+            const allyBlast = Math.min(70, Math.max(0, target.hp - 1));
+            if (allyBlast > 0) target.hp -= allyBlast;
           }
         }
       }
     }
   }
 
-  /**
-   * Computes a smart Link outgoing direction: biases slightly toward another ready ally
-   * or another enemy within a ±60 deg forward cone so Link chains feel genuinely tactical!
-   */
+  public settleFlyingUnitsToGrid(
+    units: UnitState[],
+    facilities: FacilityState[],
+    snapImmediate = true
+  ): {
+    unit: UnitState;
+    fromX: number;
+    fromY: number;
+    fromZ: number;
+    toX: number;
+    toZ: number;
+  }[] {
+    const hardBlocked = new Set<string>();
+    const softFacilityCells = new Set<string>();
+
+    for (const f of facilities) {
+      if (f.durability <= 0) continue;
+      for (const c of getFacilityCells(f)) {
+        const key = `${c.col},${c.row}`;
+        if (f.blocksMovement) {
+          hardBlocked.add(key);
+        } else {
+          softFacilityCells.add(key);
+        }
+      }
+    }
+    for (const u of units) {
+      if (u.alive && !u.flying) {
+        hardBlocked.add(`${u.col},${u.row}`);
+      }
+    }
+
+    const glides: {
+      unit: UnitState;
+      fromX: number;
+      fromY: number;
+      fromZ: number;
+      toX: number;
+      toZ: number;
+    }[] = [];
+
+    for (const u of units) {
+      if (!u.alive) continue;
+      if (!u.flying) {
+        const pos = cellToWorld(u.col, u.row);
+        u.x = pos.x;
+        u.y = 0;
+        u.z = pos.z;
+        u.vx = 0;
+        u.vy = 0;
+        u.vz = 0;
+        continue;
+      }
+
+      const pickNearest = (avoidSoft: boolean): GridCoord | null => {
+        let best: GridCoord | null = null;
+        let bestDistSq = Infinity;
+        for (let r = 0; r < GRID.rows; r++) {
+          for (let c = 0; c < GRID.cols; c++) {
+            const key = `${c},${r}`;
+            if (hardBlocked.has(key)) continue;
+            if (avoidSoft && softFacilityCells.has(key)) continue;
+            const center = cellToWorld(c, r);
+            const dSq = (center.x - u.x) ** 2 + (center.z - u.z) ** 2;
+            if (dSq < bestDistSq) {
+              bestDistSq = dSq;
+              best = { col: c, row: r };
+            }
+          }
+        }
+        return best;
+      };
+
+      const chosen =
+        pickNearest(true) ?? pickNearest(false) ?? { col: u.col, row: u.row };
+      const fromX = u.x;
+      const fromY = u.y;
+      const fromZ = u.z;
+
+      u.col = chosen.col;
+      u.row = chosen.row;
+      hardBlocked.add(`${chosen.col},${chosen.row}`);
+
+      const snapped = cellToWorld(chosen.col, chosen.row);
+      u.vx = 0;
+      u.vy = 0;
+      u.vz = 0;
+      u.flying = false;
+      u.slamBounceBoost = false;
+
+      if (snapImmediate) {
+        u.x = snapped.x;
+        u.y = 0;
+        u.z = snapped.z;
+      } else {
+        glides.push({
+          unit: u,
+          fromX,
+          fromY,
+          fromZ,
+          toX: snapped.x,
+          toZ: snapped.z,
+        });
+      }
+    }
+
+    return glides;
+  }
+
   private computeSmartLinkDir(
     ally: UnitState,
     enemy: UnitState,
@@ -844,7 +992,10 @@ export class PhysicsWorld {
 
     for (const cand of allUnits) {
       if (!cand.alive || cand.id === ally.id || cand.id === enemy.id) continue;
-      if (cand.owner === ctx.activePlayer && (cand.followUpUsed || cand.id === ctx.attackerId)) {
+      if (
+        cand.owner === ctx.activePlayer &&
+        (cand.followUpUsed || cand.id === ctx.attackerId)
+      ) {
         continue;
       }
       const tx = cand.x - enemy.x;
@@ -873,15 +1024,11 @@ export class PhysicsWorld {
     return { nx: baseX, nz: baseZ };
   }
 
-  /**
-   * Checks Link attacks from allies in OTHER cells when a flying enemy touches them or their Link zone.
-   */
   private checkAllyLinks(
     units: UnitState[],
     events: PhysicsEvent[],
     ctx: TurnPhysicsContext
   ): void {
-    // Allow smashed enemy to leave its starting square for ~0.07s before ally Links trigger
     if (ctx.turnElapsed < 0.07) return;
 
     for (const ally of units) {
@@ -921,7 +1068,7 @@ export class PhysicsWorld {
             const launchSpd = 21.5 / Math.sqrt(enemy.mass);
             enemy.vx = nx * launchSpd;
             enemy.vz = nz * launchSpd;
-            enemy.vy = Math.max(enemy.vy, 7.6);
+            enemy.vy = Math.max(enemy.vy, 8.0);
 
             const dmg = Math.round(
               UNIT_SPECS.power.followDamage * getComboMultiplier(ctx.combo)
@@ -961,7 +1108,7 @@ export class PhysicsWorld {
             const fwdZ = Math.cos(ally.yaw);
             enemy.vx = enemy.vx * 0.65 + fwdX * (13.5 / Math.sqrt(enemy.mass));
             enemy.vz = enemy.vz * 0.65 + fwdZ * (13.5 / Math.sqrt(enemy.mass));
-            enemy.vy = Math.max(enemy.vy + 3.8, 5.6);
+            enemy.vy = Math.max(enemy.vy + 3.8, 5.8);
 
             const dmg = Math.round(
               UNIT_SPECS.sniper.followDamage * getComboMultiplier(ctx.combo)
@@ -977,7 +1124,6 @@ export class PhysicsWorld {
             break;
           }
         } else if (ally.type === 'tricker') {
-          // Case 1: Airborne enemy inside floating Blue Aerial Ring -> Meteor Slam!
           if (
             horizDist <= FOLLOW_ZONES.tricker.radius + enemy.radius * 0.35 &&
             enemy.y >= FOLLOW_ZONES.tricker.minEnemyBottomY &&
@@ -1014,7 +1160,6 @@ export class PhysicsWorld {
             break;
           }
 
-          // Case 2: Grounded enemy hits Tricker ally's cell -> Lift Link kicks enemy high up!
           if (
             horizDist <= FOLLOW_ZONES.allyCellLinkRadius + enemy.radius * 0.3 &&
             enemy.y < FOLLOW_ZONES.tricker.minEnemyBottomY
@@ -1050,11 +1195,6 @@ export class PhysicsWorld {
     }
   }
 
-  /**
-   * Handles:
-   * 1. Flying enemy colliding into another enemy -> launches the second enemy too!
-   * 2. Flying enemy bumping a stationary friendly unit (after Link used or attacker) -> solid bounce.
-   */
   private resolveFlyingUnitCollisions(
     units: UnitState[],
     events: PhysicsEvent[],
@@ -1071,7 +1211,6 @@ export class PhysicsWorld {
         if (!b.alive) continue;
         if (!a.flying && !b.flying) continue;
 
-        // Vertical height overlap check
         if (a.y + a.height <= b.y || b.y + b.height <= a.y) continue;
 
         const dx = b.x - a.x;
@@ -1087,14 +1226,12 @@ export class PhysicsWorld {
         const nz = dist > 1e-4 ? dz / dist : 0;
         const overlap = minDist - dist + 0.01;
 
-        // Case A: Enemy hits Enemy! ("相手キャラにぶつかったらそいつも飛ばされる")
         if (a.owner !== ctx.activePlayer && b.owner !== ctx.activePlayer) {
           if (a.flying && !b.flying) {
             this.launchChainedEnemy(a, b, nx, nz, overlap, events, ctx);
           } else if (b.flying && !a.flying) {
             this.launchChainedEnemy(b, a, -nx, -nz, overlap, events, ctx);
           } else {
-            // Both already flying -> elastic 3D bounce
             a.x = clamp(a.x - nx * overlap * 0.5, -(maxC - a.radius), maxC - a.radius);
             a.z = clamp(a.z - nz * overlap * 0.5, -(maxC - a.radius), maxC - a.radius);
             b.x = clamp(b.x + nx * overlap * 0.5, -(maxC - b.radius), maxC - b.radius);
@@ -1130,7 +1267,6 @@ export class PhysicsWorld {
           continue;
         }
 
-        // Case B: Flying enemy bumps a stationary friendly unit (whose Link isn't triggering)
         const flyingEnemy = a.flying ? a : b;
         const outNx = a.flying ? -nx : nx;
         const outNz = a.flying ? -nz : nz;
@@ -1182,9 +1318,8 @@ export class PhysicsWorld {
       Math.max(moverSpeed * 0.92, 16.0) / Math.pow(stationaryEnemy.mass, 0.45);
     stationaryEnemy.vx = nx * launchSpd;
     stationaryEnemy.vz = nz * launchSpd;
-    stationaryEnemy.vy = Math.max(mover.vy * 0.55, 6.4);
+    stationaryEnemy.vy = Math.max(mover.vy * 0.55, 6.8);
 
-    // Deflect mover slightly so both scatter dynamically
     const dot = mover.vx * nx + mover.vz * nz;
     const tangX = mover.vx - dot * nx;
     const tangZ = mover.vz - dot * nz;
@@ -1272,7 +1407,8 @@ export class PhysicsWorld {
   }
 
   /**
-   * Predicts the targeted enemy's 3D dotted trajectory when smashed at aimYaw!
+   * Predicts the 3D parabolic trajectory and exact first impact point (wall, cuboid side/roof, unit, or ground)
+   * for State B TPS Smash Aiming!
    */
   public predictSmashTrajectory(
     attacker: UnitState,
@@ -1286,6 +1422,7 @@ export class PhysicsWorld {
     const points: Vec3[] = [];
     const reflectPoints: Vec3[] = [];
     let hitPoint: Vec3 | null = null;
+    let hitNormal: Vec3 | null = null;
 
     const simUnits: UnitState[] = allUnits.map((u) => {
       if (u.id === attacker.id) {
@@ -1314,9 +1451,8 @@ export class PhysicsWorld {
     const simAttacker = simUnits.find((u) => u.id === attacker.id);
     const simEnemy = simUnits.find((u) => u.id === targetEnemy.id);
     if (!simAttacker || !simEnemy) {
-      return { points, hitPoint, reflectPoints, landingCell: null };
+      return { points, hitPoint, hitNormal, reflectPoints, landingCell: null };
     }
-    // Keep enemy immortal during preview so trajectory doesn't vanish on lethal preview
     simEnemy.hp = 999999;
 
     const ctx: TurnPhysicsContext = {
@@ -1327,18 +1463,23 @@ export class PhysicsWorld {
       followUpsThisTurn: 0,
     };
 
-    this.initiateSmash(simAttacker, simEnemy, aimYaw, ctx);
+    const previewTiming: TimingJudgement = {
+      grade: 'GOOD',
+      speedMult: 1.0,
+      damageMult: 1.0,
+      color: '#38bdf8',
+    };
+    this.initiateSmash(simAttacker, simEnemy, aimYaw, previewTiming, ctx, true);
 
-    const yOff = 0.32;
+    const centerOffset = simEnemy.height * 0.5;
     points.push({
       x: simEnemy.x,
-      y: simEnemy.y + yOff,
+      y: simEnemy.y + centerOffset,
       z: simEnemy.z,
     });
 
-    const dtStep = 0.016;
+    const dtStep = 0.015;
     const maxSteps = 120;
-    let wasHighAirborne = simEnemy.vy > 8.0;
 
     for (let i = 0; i < maxSteps; i++) {
       const prevVx = simEnemy.vx;
@@ -1348,84 +1489,78 @@ export class PhysicsWorld {
 
       const { events } = this.step(dtStep, simUnits, simFacs, ctx);
 
-      points.push({
+      const curPt = {
         x: simEnemy.x,
-        y: simEnemy.y + yOff,
+        y: simEnemy.y + centerOffset,
         z: simEnemy.z,
-      });
+      };
+      points.push(curPt);
 
-      if (simEnemy.y > 1.2) wasHighAirborne = true;
-
-      // Stop primary dotted arc at Ally Link or Enemy Chain impact!
-      const specialHit = events.find(
+      // 1. Check facility / wall / roof / unit collision event
+      const impactEv = events.find(
         (e) =>
+          e.kind === 'wall' ||
+          e.kind === 'roof_bounce' ||
+          e.kind === 'bumper_front' ||
+          e.kind === 'bumper_back' ||
+          e.kind === 'block_bounce' ||
+          e.kind === 'spike_hit' ||
           e.kind === 'follow_power' ||
           e.kind === 'follow_sniper' ||
           e.kind === 'follow_tricker' ||
           e.kind === 'enemy_chain'
       );
-      if (specialHit) {
-        hitPoint = {
-          x: simEnemy.x,
-          y: simEnemy.y + yOff,
-          z: simEnemy.z,
-        };
-        // Short post-link preview segment
-        reflectPoints.push({ ...hitPoint });
+
+      if (impactEv) {
+        hitPoint = impactEv.position
+          ? { ...impactEv.position }
+          : { ...curPt };
+        hitNormal =
+          impactEv.kind === 'roof_bounce'
+            ? { x: 0, y: 1, z: 0 }
+            : { x: -(prevVx || 0), y: 0, z: -(prevVz || 1) };
+
+        reflectPoints.push({ ...curPt });
         for (let r = 0; r < 14; r++) {
           this.step(dtStep, simUnits, simFacs, ctx);
           reflectPoints.push({
             x: simEnemy.x,
-            y: simEnemy.y + yOff,
+            y: simEnemy.y + centerOffset,
             z: simEnemy.z,
           });
         }
         break;
       }
 
-      // Stop at first high-parabola landing bounce
+      // 2. Check first ground landing of the 3D parabolic arc ("最初に衝突する地点（施設・壁・地面）")
       if (
-        wasHighAirborne &&
-        i > 6 &&
+        i > 4 &&
         ((prevY > 0.02 && simEnemy.y <= 0.01) ||
-          (prevVy < 0 && simEnemy.vy >= 0 && simEnemy.y < 0.42))
+          (prevVy < -1.0 && simEnemy.vy >= 0 && simEnemy.y < 0.45))
       ) {
-        hitPoint = { x: simEnemy.x, y: 0.16, z: simEnemy.z };
-        break;
-      }
+        hitPoint = { x: simEnemy.x, y: 0.08, z: simEnemy.z };
+        hitNormal = { x: 0, y: 1, z: 0 };
 
-      const prevSpd = Math.hypot(prevVx, prevVz);
-      const curSpd = Math.hypot(simEnemy.vx, simEnemy.vz);
-      if (curSpd < 0.25 && simEnemy.y <= 0.02) {
-        hitPoint = { x: simEnemy.x, y: 0.16, z: simEnemy.z };
-        break;
-      }
-
-      // Stop at first wall / bumper / spike reflection + show reflected dotted segment
-      if (prevSpd > 0.5 && curSpd > 0.2) {
-        const cosAng = (prevVx * simEnemy.vx + prevVz * simEnemy.vz) / (prevSpd * curSpd);
-        if (cosAng < 0.75) {
-          hitPoint = {
+        reflectPoints.push({ ...curPt });
+        for (let r = 0; r < 12; r++) {
+          this.step(dtStep, simUnits, simFacs, ctx);
+          reflectPoints.push({
             x: simEnemy.x,
-            y: simEnemy.y + yOff,
+            y: simEnemy.y + centerOffset,
             z: simEnemy.z,
-          };
-          reflectPoints.push({ ...hitPoint });
-          for (let r = 0; r < 16; r++) {
-            this.step(dtStep, simUnits, simFacs, ctx);
-            reflectPoints.push({
-              x: simEnemy.x,
-              y: simEnemy.y + yOff,
-              z: simEnemy.z,
-            });
-            if (Math.hypot(simEnemy.vx, simEnemy.vz) < 0.3) break;
-          }
-          break;
+          });
         }
+        break;
+      }
+
+      if (Math.hypot(simEnemy.vx, simEnemy.vz) < 0.25 && simEnemy.y <= 0.02) {
+        hitPoint = { x: simEnemy.x, y: 0.08, z: simEnemy.z };
+        hitNormal = { x: 0, y: 1, z: 0 };
+        break;
       }
     }
 
     const landingCell = worldToCell(simEnemy.x, simEnemy.z);
-    return { points, hitPoint, reflectPoints, landingCell };
+    return { points, hitPoint, hitNormal, reflectPoints, landingCell };
   }
 }

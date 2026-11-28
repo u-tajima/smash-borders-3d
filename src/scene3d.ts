@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import {
   cellToWorld,
+  FACILITY_SPECS,
   FOLLOW_ZONES,
   GRID,
   isValidCell,
+  spanToWorldCenter,
   TEAM_COLORS,
   worldToCell,
 } from './constants';
@@ -35,13 +37,15 @@ interface UnitVisual {
 
 interface FacilityVisual {
   type: FacilityType;
+  spanCols: number;
+  spanRows: number;
   root: THREE.Group;
   topPlate?: THREE.Group;
   chevrons?: THREE.Mesh[];
   spikeCoreMat?: THREE.MeshStandardMaterial;
-  spikeConeMat?: THREE.MeshStandardMaterial;
   crackWire?: THREE.LineSegments;
   bumperFrontMat?: THREE.MeshStandardMaterial;
+  blockMat?: THREE.MeshStandardMaterial;
 }
 
 interface ActiveVfx {
@@ -83,19 +87,25 @@ export class Scene3D {
   private container: HTMLElement;
   private shadowTex: THREE.CanvasTexture;
 
-  private theta = 0.16;
-  private phi = 0.80;
+  // Camera Mode: 'overview' (State A / C) vs 'tps' (State B Smash Screen)
+  private cameraMode: 'overview' | 'tps' = 'overview';
+  private theta = 0.06;
+  private phi = 0.78;
   private distance = 28;
-  private targetTheta = 0.16;
-  private targetPhi = 0.80;
+  private targetTheta = 0.06;
+  private targetPhi = 0.78;
   private targetDistance = 28;
-  private lookTarget = new THREE.Vector3(0, 0.5, 0);
+
+  private currentCamPos = new THREE.Vector3(0, 22, 22);
+  private currentLookAt = new THREE.Vector3(0, 0.6, 0);
+  private tpsTargetPos = new THREE.Vector3(0, 3, 10);
+  private tpsTargetLook = new THREE.Vector3(0, 1.2, 0);
   public cameraLocked = false;
 
   private shakeIntensity = 0;
 
   // 8x8 Grid visuals
-  private wallPanels: { mesh: THREE.Mesh; normal: THREE.Vector3 }[] = [];
+  private wallPanels: { mesh: THREE.Mesh; normal: THREE.Vector3; pos: THREE.Vector3 }[] = [];
   private cellOverlays: THREE.Mesh[][] = [];
   private destFrameMesh!: THREE.LineLoop;
   private floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -107,14 +117,14 @@ export class Scene3D {
   private ghostGroup: THREE.Group | null = null;
   private ghostType: FacilityType | null = null;
 
-  // Smash Fan ("飛ばせる方向") & Dotted Trajectory ("点線の軌道")
+  // State B Smash Aim Visuals (Fan Sector + 3D Parabolic Dots + 3D Bullseye Hit Reticle)
   private aimGroup = new THREE.Group();
-  private fanFillMesh: THREE.Mesh;
-  private fanBorderLine: THREE.Line;
-  private mainDottedLine: THREE.Line;
+  private fanFillMesh!: THREE.Mesh;
+  private fanBorderLine!: THREE.Line;
+  private mainDottedLine!: THREE.Line;
   private dotMeshes: THREE.Mesh[] = [];
-  private reflectDottedLine: THREE.Line;
-  private hitMarkerRing: THREE.Mesh;
+  private reflectDottedLine!: THREE.Line;
+  private hitBullseyeGroup = new THREE.Group();
 
   private vfxList: ActiveVfx[] = [];
   private elapsed = 0;
@@ -122,12 +132,12 @@ export class Scene3D {
   constructor(container: HTMLElement) {
     this.container = container;
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x070b14);
-    this.scene.fog = new THREE.FogExp2(0x070b14, 0.011);
+    this.scene.background = new THREE.Color(0x080e1a);
+    this.scene.fog = new THREE.FogExp2(0x080e1a, 0.009);
 
     const w = container.clientWidth || window.innerWidth;
     const h = container.clientHeight || window.innerHeight;
-    this.camera = new THREE.PerspectiveCamera(44, w / h, 0.5, 160);
+    this.camera = new THREE.PerspectiveCamera(46, w / h, 0.4, 180);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -141,81 +151,9 @@ export class Scene3D {
 
     this.setupLights();
     this.buildArena8x8();
+    this.buildSmashAimVisuals();
 
-    // Smash Fan & Dotted Trajectory visuals
-    this.scene.add(this.aimGroup);
-    this.fanFillMesh = new THREE.Mesh(
-      new THREE.BufferGeometry(),
-      new THREE.MeshBasicMaterial({
-        color: 0xfacc15,
-        transparent: true,
-        opacity: 0.16,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      })
-    );
-    this.fanBorderLine = new THREE.Line(
-      new THREE.BufferGeometry(),
-      new THREE.LineBasicMaterial({
-        color: 0xfde047,
-        transparent: true,
-        opacity: 0.65,
-      })
-    );
-
-    this.mainDottedLine = new THREE.Line(
-      new THREE.BufferGeometry(),
-      new THREE.LineDashedMaterial({
-        color: 0xffffff,
-        dashSize: 0.34,
-        gapSize: 0.26,
-        transparent: true,
-        opacity: 0.95,
-      })
-    );
-
-    this.reflectDottedLine = new THREE.Line(
-      new THREE.BufferGeometry(),
-      new THREE.LineDashedMaterial({
-        color: 0x7dd3fc,
-        dashSize: 0.28,
-        gapSize: 0.26,
-        transparent: true,
-        opacity: 0.72,
-      })
-    );
-
-    this.hitMarkerRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.32, 0.58, 24),
-      new THREE.MeshBasicMaterial({
-        color: 0xfef08a,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.92,
-      })
-    );
-    this.hitMarkerRing.rotation.x = -Math.PI / 2;
-
-    // Pool of glowing 3D dots along the dotted trajectory for high visibility on mobile
-    const dotGeo = new THREE.SphereGeometry(0.11, 10, 8);
-    const dotMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
-    for (let i = 0; i < 28; i++) {
-      const dm = new THREE.Mesh(dotGeo, dotMat);
-      dm.visible = false;
-      this.dotMeshes.push(dm);
-      this.aimGroup.add(dm);
-    }
-
-    this.aimGroup.add(
-      this.fanFillMesh,
-      this.fanBorderLine,
-      this.mainDottedLine,
-      this.reflectDottedLine,
-      this.hitMarkerRing
-    );
-    this.aimGroup.visible = false;
-
-    this.updateResponsiveDistance();
+    this.updateResponsiveDistance(w, h);
     this.distance = this.targetDistance;
     this.applyCameraTransform(0);
 
@@ -223,16 +161,118 @@ export class Scene3D {
   }
 
   private setupLights(): void {
-    const hemi = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 1.15);
+    const hemi = new THREE.HemisphereLight(0xbfe0ff, 0x1e293b, 1.2);
     this.scene.add(hemi);
 
-    const dir = new THREE.DirectionalLight(0xffffff, 1.35);
-    dir.position.set(12, 26, 14);
+    const dir = new THREE.DirectionalLight(0xffffff, 1.4);
+    dir.position.set(14, 28, 16);
     this.scene.add(dir);
 
-    const rim = new THREE.DirectionalLight(0x38bdf8, 0.5);
-    rim.position.set(-14, 12, -16);
+    const rim = new THREE.DirectionalLight(0x38bdf8, 0.55);
+    rim.position.set(-16, 14, -14);
     this.scene.add(rim);
+  }
+
+  private buildSmashAimVisuals(): void {
+    this.scene.add(this.aimGroup);
+
+    // Orange-Red Smash Sector ("敵を飛ばせる範囲")
+    this.fanFillMesh = new THREE.Mesh(
+      new THREE.BufferGeometry(),
+      new THREE.MeshBasicMaterial({
+        color: 0xf97316,
+        transparent: true,
+        opacity: 0.32,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    this.fanBorderLine = new THREE.Line(
+      new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({
+        color: 0xfb923c,
+        transparent: true,
+        opacity: 0.92,
+      })
+    );
+
+    // 3D Parabolic Trajectory ("飛ぶ軌道")
+    this.mainDottedLine = new THREE.Line(
+      new THREE.BufferGeometry(),
+      new THREE.LineDashedMaterial({
+        color: 0x38bdf8,
+        dashSize: 0.28,
+        gapSize: 0.24,
+        transparent: true,
+        opacity: 0.9,
+      })
+    );
+
+    this.reflectDottedLine = new THREE.Line(
+      new THREE.BufferGeometry(),
+      new THREE.LineDashedMaterial({
+        color: 0x93c5fd,
+        dashSize: 0.22,
+        gapSize: 0.26,
+        transparent: true,
+        opacity: 0.55,
+      })
+    );
+
+    const dotGeo = new THREE.SphereGeometry(0.12, 10, 8);
+    const dotMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+    for (let i = 0; i < 32; i++) {
+      const dm = new THREE.Mesh(dotGeo, dotMat);
+      dm.visible = false;
+      this.dotMeshes.push(dm);
+      this.aimGroup.add(dm);
+    }
+
+    // Billboarded 3D Bullseye Target Marker ("当たる場所")
+    const outerRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.52, 0.68, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0xf97316,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.96,
+        depthTest: false,
+      })
+    );
+    const innerRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.18, 0.30, 24),
+      new THREE.MeshBasicMaterial({
+        color: 0xfef08a,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.98,
+        depthTest: false,
+      })
+    );
+    const tickMat = new THREE.MeshBasicMaterial({
+      color: 0xfb923c,
+      side: THREE.DoubleSide,
+      depthTest: false,
+    });
+    for (let k = 0; k < 4; k++) {
+      const tick = new THREE.Mesh(new THREE.PlaneGeometry(0.12, 0.34), tickMat);
+      const ang = (k * Math.PI) / 2 + Math.PI / 4;
+      tick.position.set(Math.cos(ang) * 0.72, Math.sin(ang) * 0.72, 0);
+      tick.rotation.z = ang;
+      this.hitBullseyeGroup.add(tick);
+    }
+    this.hitBullseyeGroup.add(outerRing, innerRing);
+    this.hitBullseyeGroup.renderOrder = 10;
+    this.hitBullseyeGroup.visible = false;
+
+    this.aimGroup.add(
+      this.fanFillMesh,
+      this.fanBorderLine,
+      this.mainDottedLine,
+      this.reflectDottedLine,
+      this.hitBullseyeGroup
+    );
+    this.aimGroup.visible = false;
   }
 
   private buildArena8x8(): void {
@@ -240,30 +280,28 @@ export class Scene3D {
     const half = GRID.halfBoard;
     const cs = GRID.cellSize;
 
-    // Base slab
     const slab = new THREE.Mesh(
-      new THREE.BoxGeometry(S + 0.6, 0.6, S + 0.6),
+      new THREE.BoxGeometry(S + 0.4, 0.6, S + 0.4),
       new THREE.MeshStandardMaterial({
         color: 0x0b1222,
-        roughness: 0.8,
-        metalness: 0.2,
+        roughness: 0.82,
+        metalness: 0.18,
       })
     );
     slab.position.y = -0.31;
     this.scene.add(slab);
 
-    // 8x8 Checkerboard base tiles + dynamic highlight overlay tiles
-    const baseTileGeo = new THREE.PlaneGeometry(cs * 0.96, cs * 0.96);
+    // 100% snug 8x8 tiles
+    const baseTileGeo = new THREE.PlaneGeometry(cs, cs);
     const evenMat = new THREE.MeshStandardMaterial({
       color: 0x0f172a,
-      roughness: 0.85,
+      roughness: 0.86,
     });
     const oddMat = new THREE.MeshStandardMaterial({
       color: 0x162238,
-      roughness: 0.85,
+      roughness: 0.86,
     });
-
-    const overlayGeo = new THREE.PlaneGeometry(cs * 0.9, cs * 0.9);
+    const overlayGeo = new THREE.PlaneGeometry(cs * 0.94, cs * 0.94);
 
     for (let c = 0; c < GRID.cols; c++) {
       this.cellOverlays[c] = [];
@@ -280,28 +318,27 @@ export class Scene3D {
         const ovMat = new THREE.MeshBasicMaterial({
           color: 0x38bdf8,
           transparent: true,
-          opacity: 0.25,
+          opacity: 0.26,
           side: THREE.DoubleSide,
           depthWrite: false,
         });
         const ovMesh = new THREE.Mesh(overlayGeo, ovMat);
         ovMesh.rotation.x = -Math.PI / 2;
-        ovMesh.position.set(pos.x, 0.014, pos.z);
+        ovMesh.position.set(pos.x, 0.016, pos.z);
         ovMesh.visible = false;
         this.scene.add(ovMesh);
         this.cellOverlays[c][r] = ovMesh;
       }
     }
 
-    // Crisp 8x8 grid lines
     const gridPts: THREE.Vector3[] = [];
     for (let i = 0; i <= GRID.cols; i++) {
       const coord = -half + i * cs;
       gridPts.push(
-        new THREE.Vector3(coord, 0.01, -half),
-        new THREE.Vector3(coord, 0.01, half),
-        new THREE.Vector3(-half, 0.01, coord),
-        new THREE.Vector3(half, 0.01, coord)
+        new THREE.Vector3(coord, 0.012, -half),
+        new THREE.Vector3(coord, 0.012, half),
+        new THREE.Vector3(-half, 0.012, coord),
+        new THREE.Vector3(half, 0.012, coord)
       );
     }
     const gridLines = new THREE.LineSegments(
@@ -314,7 +351,6 @@ export class Scene3D {
     );
     this.scene.add(gridLines);
 
-    // Destination cell frame highlight
     const fh = cs * 0.48;
     const framePts = [
       new THREE.Vector3(-fh, 0.03, -fh),
@@ -329,9 +365,8 @@ export class Scene3D {
     this.destFrameMesh.visible = false;
     this.scene.add(this.destFrameMesh);
 
-    // P1 (+Z) and P2 (-Z) endzone color bars
     const p1Bar = new THREE.Mesh(
-      new THREE.PlaneGeometry(S, 0.24),
+      new THREE.PlaneGeometry(S, 0.22),
       new THREE.MeshBasicMaterial({
         color: TEAM_COLORS[1].num,
         transparent: true,
@@ -339,11 +374,11 @@ export class Scene3D {
       })
     );
     p1Bar.rotation.x = -Math.PI / 2;
-    p1Bar.position.set(0, 0.012, half - 0.14);
+    p1Bar.position.set(0, 0.014, half - 0.12);
     this.scene.add(p1Bar);
 
     const p2Bar = new THREE.Mesh(
-      new THREE.PlaneGeometry(S, 0.24),
+      new THREE.PlaneGeometry(S, 0.22),
       new THREE.MeshBasicMaterial({
         color: TEAM_COLORS[2].num,
         transparent: true,
@@ -351,10 +386,9 @@ export class Scene3D {
       })
     );
     p2Bar.rotation.x = -Math.PI / 2;
-    p2Bar.position.set(0, 0.012, -half + 0.14);
+    p2Bar.position.set(0, 0.014, -half + 0.12);
     this.scene.add(p2Bar);
 
-    // Tall outer perimeter force-field walls
     const wallDefs = [
       {
         w: S,
@@ -397,13 +431,13 @@ export class Scene3D {
       mesh.position.copy(wd.pos);
       mesh.rotation.y = wd.rotY;
       this.scene.add(mesh);
-      this.wallPanels.push({ mesh, normal: wd.normal });
+      this.wallPanels.push({ mesh, normal: wd.normal, pos: wd.pos });
 
       const curb = new THREE.Mesh(
-        new THREE.BoxGeometry(wd.w + 0.3, 0.3, 0.24),
+        new THREE.BoxGeometry(wd.w + 0.24, 0.26, 0.22),
         new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5 })
       );
-      curb.position.set(wd.pos.x, 0.15, wd.pos.z);
+      curb.position.set(wd.pos.x, 0.13, wd.pos.z);
       curb.rotation.y = wd.rotY;
       this.scene.add(curb);
     }
@@ -421,7 +455,7 @@ export class Scene3D {
         new THREE.LineBasicMaterial({
           color: railY === GRID.wallHeight ? 0x38bdf8 : 0x1e3a8a,
           transparent: true,
-          opacity: railY === GRID.wallHeight ? 0.4 : 0.22,
+          opacity: railY === GRID.wallHeight ? 0.42 : 0.22,
         })
       );
       this.scene.add(rail);
@@ -443,38 +477,100 @@ export class Scene3D {
   ): void {
     const aspect = w / Math.max(h, 1);
     if (aspect < 0.85) {
-      this.targetDistance = Math.min(68, 26.8 / Math.max(aspect, 0.38));
-      // Shift projection slightly upward on tall portrait screens so the 8x8 board sits cleanly above the bottom HUD!
-      this.camera.setViewOffset(w, h, 0, Math.round(h * 0.075), w, h);
+      this.targetDistance = Math.min(64, 24.2 / Math.max(aspect, 0.38));
     } else {
-      this.targetDistance = 26.5;
-      this.camera.clearViewOffset();
+      this.targetDistance = 25.5;
     }
+    this.camera.clearViewOffset();
     this.camera.updateProjectionMatrix();
   }
 
-  public resetCameraForPlayer(player: PlayerId, instant = false): void {
-    const isPortrait = this.camera.aspect < 0.85;
-    const baseTilt = isPortrait ? 0.05 : 0.14;
-    this.targetTheta = player === 1 ? baseTilt : Math.PI + baseTilt;
-    this.targetPhi = 0.80;
-    this.updateResponsiveDistance();
-    if (instant) {
-      this.theta = this.targetTheta;
-      this.phi = this.targetPhi;
-      this.distance = this.targetDistance;
+  public setOverviewMode(player?: PlayerId, instant = false): void {
+    this.cameraMode = 'overview';
+    this.camera.fov = 46;
+    this.camera.updateProjectionMatrix();
+    if (player !== undefined) {
+      const isPortrait = this.camera.aspect < 0.85;
+      const baseTilt = isPortrait ? 0.05 : 0.14;
+      this.targetTheta = player === 1 ? baseTilt : Math.PI + baseTilt;
+      this.targetPhi = 0.78;
+      this.updateResponsiveDistance();
+      if (instant) {
+        this.theta = this.targetTheta;
+        this.phi = this.targetPhi;
+        this.distance = this.targetDistance;
+        const sinPhi = Math.sin(this.phi);
+        const cosPhi = Math.cos(this.phi);
+        this.currentCamPos.set(
+          this.distance * sinPhi * Math.sin(this.theta),
+          0.5 + this.distance * cosPhi,
+          this.distance * sinPhi * Math.cos(this.theta)
+        );
+        this.currentLookAt.set(0, 0.5, 0);
+      }
     }
   }
 
+  /**
+   * State B: Switches camera to TPS behind-attacker perspective overlooking the enemy & background cuboids!
+   */
+  public setTpsCameraTarget(
+    attackerPos: Vec3,
+    enemyPos: Vec3,
+    aimYaw: number
+  ): void {
+    this.cameraMode = 'tps';
+    // Portrait screens have a very narrow horizontal FOV, so widen the vertical FOV to keep the fan in view
+    const tpsFov = this.camera.aspect < 0.75 ? 68 : 54;
+    if (this.camera.fov !== tpsFov) {
+      this.camera.fov = tpsFov;
+      this.camera.clearViewOffset();
+      this.camera.updateProjectionMatrix();
+    }
+
+    const baseDx = enemyPos.x - attackerPos.x;
+    const baseDz = enemyPos.z - attackerPos.z;
+    const baseLen = Math.hypot(baseDx, baseDz) || 1;
+    const bnx = baseDx / baseLen;
+    const bnz = baseDz / baseLen;
+
+    this.tpsEnemyPos.set(enemyPos.x, 0, enemyPos.z);
+    this.tpsAttackerPos.set(attackerPos.x, 0, attackerPos.z);
+
+    const aimX = Math.sin(aimYaw);
+    const aimZ = Math.cos(aimYaw);
+
+    // Blend 70% attacker->enemy axis + 30% current aim angle for natural TPS tracking
+    let fwdX = bnx * 0.7 + aimX * 0.3;
+    let fwdZ = bnz * 0.7 + aimZ * 0.3;
+    const fLen = Math.hypot(fwdX, fwdZ) || 1;
+    fwdX /= fLen;
+    fwdZ /= fLen;
+
+    const backDist = this.camera.aspect < 0.75 ? 6.8 : 6.2;
+    const camHeight = this.camera.aspect < 0.75 ? 4.3 : 3.9;
+
+    this.tpsTargetPos.set(
+      attackerPos.x - fwdX * backDist,
+      camHeight,
+      attackerPos.z - fwdZ * backDist
+    );
+    this.tpsTargetLook.set(
+      enemyPos.x + fwdX * 5.0,
+      0.95,
+      enemyPos.z + fwdZ * 5.0
+    );
+  }
+
   public orbitBy(deltaX: number, deltaY: number): void {
-    if (this.cameraLocked) return;
+    if (this.cameraLocked || this.cameraMode !== 'overview') return;
     this.targetTheta -= deltaX * 0.0075;
     this.targetPhi = Math.max(0.42, Math.min(1.25, this.targetPhi - deltaY * 0.006));
   }
 
   public zoomBy(delta: number): void {
-    if (this.cameraLocked) return;
-    this.targetDistance = Math.max(17, Math.min(72, this.targetDistance + delta));
+    if (this.cameraLocked || this.cameraMode !== 'overview') return;
+    this.targetDistance = Math.max(17, Math.min(68, this.targetDistance + delta));
   }
 
   public triggerShake(intensity: number): void {
@@ -510,7 +606,7 @@ export class Scene3D {
       m.visible = true;
       const mat = m.material as THREE.MeshBasicMaterial;
       mat.color.setHex(moveHex);
-      mat.opacity = 0.24;
+      mat.opacity = 0.25;
     }
 
     for (const eCell of hl.adjacentEnemyCells) {
@@ -523,7 +619,7 @@ export class Scene3D {
         hl.targetedEnemyCell.col === eCell.col &&
         hl.targetedEnemyCell.row === eCell.row;
       mat.color.setHex(isTargeted ? 0xef4444 : 0xf97316);
-      mat.opacity = isTargeted ? 0.46 : 0.28;
+      mat.opacity = isTargeted ? 0.48 : 0.36;
     }
 
     if (hl.destCell && isValidCell(hl.destCell.col, hl.destCell.row)) {
@@ -535,7 +631,7 @@ export class Scene3D {
       m.visible = true;
       const mat = m.material as THREE.MeshBasicMaterial;
       mat.color.setHex(0xfef08a);
-      mat.opacity = 0.34;
+      mat.opacity = 0.32;
     }
   }
 
@@ -569,7 +665,7 @@ export class Scene3D {
     return {
       x: (v.x * 0.5 + 0.5) * rect.width + rect.left,
       y: (-v.y * 0.5 + 0.5) * rect.height + rect.top,
-      visible: v.z < 1,
+      visible: v.z < 1 && v.z > -1,
     };
   }
 
@@ -769,7 +865,7 @@ export class Scene3D {
     selectRing.visible = false;
 
     const targetRing = new THREE.Mesh(
-      new THREE.RingGeometry(u.radius + 0.28, u.radius + 0.46, 32),
+      new THREE.RingGeometry(u.radius + 0.28, u.radius + 0.48, 32),
       new THREE.MeshBasicMaterial({
         color: 0xef4444,
         side: THREE.DoubleSide,
@@ -781,7 +877,6 @@ export class Scene3D {
     targetRing.position.y = 0.036;
     targetRing.visible = false;
 
-    // Ground Y=0 drop shadow
     const shadowMat = new THREE.MeshBasicMaterial({
       map: this.shadowTex,
       transparent: true,
@@ -844,107 +939,147 @@ export class Scene3D {
   }
 
   /**
-   * Builds a 1x1 grid-cell-sized facility ("施設は区と同じ面積").
+   * Builds 100% Grid-Flush Cuboids (1x1 or 2x2 cells with zero gap between adjacent cuboids!).
    */
   private buildFacilityMesh(type: FacilityType, isGhost = false): FacilityVisual {
     const root = new THREE.Group();
-    const cs = GRID.cellSize;
-    const padSize = cs * 0.94;
-
-    // 1x1 Cell Base Pad so every facility clearly matches 1 grid cell's exact area
-    const padFrame = new THREE.LineSegments(
-      new THREE.EdgesGeometry(new THREE.BoxGeometry(padSize, 0.06, padSize)),
-      new THREE.LineBasicMaterial({
-        color: isGhost ? 0x38bdf8 : 0x64748b,
-        transparent: true,
-        opacity: isGhost ? 0.9 : 0.65,
-      })
-    );
-    padFrame.position.y = 0.03;
-    root.add(padFrame);
+    const spec = FACILITY_SPECS[type];
+    const W = spec.spanCols * GRID.cellSize;
+    const D = spec.spanRows * GRID.cellSize;
+    const H = spec.height;
 
     if (type === 'bumper') {
-      const h = 5.4;
-      const w = cs * 0.9;
-      const backD = cs * 0.24;
-      const frontD = cs * 0.12;
-
-      const floorTile = new THREE.Mesh(
-        new THREE.BoxGeometry(padSize, 0.08, padSize),
-        new THREE.MeshStandardMaterial({
-          color: 0x18181b,
-          roughness: 0.85,
-          transparent: isGhost,
-          opacity: isGhost ? 0.45 : 0.88,
-        })
-      );
-      floorTile.position.y = 0.04;
-      root.add(floorTile);
+      // 1x1 Tall Cuboid: Dark matte body + Flush bright neon front wall (+Z)
+      const frontThick = 0.16;
+      const bodyD = D - frontThick;
 
       const backMat = new THREE.MeshStandardMaterial({
         color: 0x27272a,
-        roughness: 0.88,
-        metalness: 0.15,
+        roughness: 0.85,
+        metalness: 0.18,
         transparent: isGhost,
         opacity: isGhost ? 0.55 : 1,
       });
-      const backMesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, backD), backMat);
-      backMesh.position.set(0, h * 0.5, -frontD * 0.5);
-      root.add(backMesh);
+      const bodyGeo = new THREE.BoxGeometry(W, H, bodyD);
+      const bodyMesh = new THREE.Mesh(bodyGeo, backMat);
+      bodyMesh.position.set(0, H * 0.5, -frontThick * 0.5);
+      root.add(bodyMesh);
 
       const frontMat = new THREE.MeshStandardMaterial({
         color: 0x00ffa3,
         emissive: 0x00ffa3,
-        emissiveIntensity: 0.68,
-        roughness: 0.2,
+        emissiveIntensity: 0.65,
+        roughness: 0.22,
         transparent: isGhost,
-        opacity: isGhost ? 0.7 : 1,
+        opacity: isGhost ? 0.72 : 1,
       });
       const frontMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(w * 0.98, h * 0.96, frontD),
+        new THREE.BoxGeometry(W, H, frontThick),
         frontMat
       );
-      frontMesh.position.set(0, h * 0.5, backD * 0.5);
+      frontMesh.position.set(0, H * 0.5, bodyD * 0.5);
       root.add(frontMesh);
 
-      const arrowGeo = new THREE.ConeGeometry(0.36, 0.54, 3);
-      arrowGeo.rotateX(Math.PI / 2);
-      const floorArrow = new THREE.Mesh(
-        arrowGeo,
-        new THREE.MeshBasicMaterial({
-          color: 0x00ffa3,
+      const wire = new THREE.LineSegments(
+        new THREE.EdgesGeometry(new THREE.BoxGeometry(W, H, D)),
+        new THREE.LineBasicMaterial({ color: 0x52525b, transparent: true, opacity: 0.7 })
+      );
+      wire.position.y = H * 0.5;
+      root.add(wire);
+
+      // Roof directional chevron pointing toward +Z front face
+      const roofArrowGeo = new THREE.ConeGeometry(0.42, 0.7, 3);
+      roofArrowGeo.rotateX(Math.PI / 2);
+      const roofArrow = new THREE.Mesh(
+        roofArrowGeo,
+        new THREE.MeshBasicMaterial({ color: 0x00ffa3 })
+      );
+      roofArrow.position.set(0, H + 0.06, 0.25);
+      root.add(roofArrow);
+
+      return {
+        type,
+        spanCols: spec.spanCols,
+        spanRows: spec.spanRows,
+        root,
+        bumperFrontMat: frontMat,
+      };
+    }
+
+    if (type === 'block') {
+      // 2x2 Snug Mid-Height Urban Building Cuboid
+      const blockMat = new THREE.MeshStandardMaterial({
+        color: 0x334155,
+        roughness: 0.68,
+        metalness: 0.25,
+        emissive: 0x0f172a,
+        emissiveIntensity: 0.3,
+        transparent: isGhost,
+        opacity: isGhost ? 0.58 : 1,
+      });
+      const boxGeo = new THREE.BoxGeometry(W, H, D);
+      const box = new THREE.Mesh(boxGeo, blockMat);
+      box.position.y = H * 0.5;
+      root.add(box);
+
+      // Crisp roof trim & architectural window bands flush with cuboid
+      const roofTrim = new THREE.Mesh(
+        new THREE.BoxGeometry(W * 0.92, 0.12, D * 0.92),
+        new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.5 })
+      );
+      roofTrim.position.y = H + 0.04;
+      root.add(roofTrim);
+
+      const edges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(boxGeo),
+        new THREE.LineBasicMaterial({
+          color: 0x94a3b8,
           transparent: true,
-          opacity: isGhost ? 0.65 : 0.9,
+          opacity: 0.65,
         })
       );
-      floorArrow.position.set(0, 0.11, cs * 0.32);
-      root.add(floorArrow);
+      edges.position.y = H * 0.5;
+      root.add(edges);
 
-      return { type, root, bumperFrontMat: frontMat };
+      return {
+        type,
+        spanCols: spec.spanCols,
+        spanRows: spec.spanRows,
+        root,
+        blockMat,
+      };
     }
 
     if (type === 'accel') {
-      const h = 0.12;
+      // 1x1 Low Flush Cuboid Platform
+      const boxGeo = new THREE.BoxGeometry(W, H, D);
       const plate = new THREE.Mesh(
-        new THREE.BoxGeometry(padSize, h, padSize),
+        boxGeo,
         new THREE.MeshStandardMaterial({
           color: 0x1e293b,
-          roughness: 0.5,
-          transparent: true,
-          opacity: isGhost ? 0.5 : 0.9,
+          roughness: 0.55,
+          transparent: isGhost,
+          opacity: isGhost ? 0.55 : 1,
         })
       );
-      plate.position.y = h * 0.5;
+      plate.position.y = H * 0.5;
       root.add(plate);
+
+      const edges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(boxGeo),
+        new THREE.LineBasicMaterial({ color: 0xfacc15 })
+      );
+      edges.position.y = H * 0.5;
+      root.add(edges);
 
       const chevrons: THREE.Mesh[] = [];
       const chevShape = new THREE.Shape();
-      chevShape.moveTo(-0.72, -0.24);
-      chevShape.lineTo(0, 0.28);
-      chevShape.lineTo(0.72, -0.24);
-      chevShape.lineTo(0.5, -0.36);
+      chevShape.moveTo(-0.76, -0.25);
+      chevShape.lineTo(0, 0.3);
+      chevShape.lineTo(0.76, -0.25);
+      chevShape.lineTo(0.52, -0.38);
       chevShape.lineTo(0, 0.02);
-      chevShape.lineTo(-0.5, -0.36);
+      chevShape.lineTo(-0.52, -0.38);
       chevShape.closePath();
       const chevGeo = new THREE.ShapeGeometry(chevShape);
       chevGeo.rotateX(-Math.PI / 2);
@@ -954,91 +1089,92 @@ export class Scene3D {
         const cMat = new THREE.MeshBasicMaterial({
           color: 0xfacc15,
           transparent: true,
-          opacity: isGhost ? 0.65 : 0.9,
+          opacity: isGhost ? 0.65 : 0.92,
           side: THREE.DoubleSide,
         });
         const cMesh = new THREE.Mesh(chevGeo, cMat);
-        cMesh.position.set(0, h + 0.02, -0.62 + i * 0.62);
+        cMesh.position.set(0, H + 0.015, -0.64 + i * 0.64);
         root.add(cMesh);
         chevrons.push(cMesh);
       }
 
-      return { type, root, chevrons };
+      return {
+        type,
+        spanCols: spec.spanCols,
+        spanRows: spec.spanRows,
+        root,
+        chevrons,
+      };
     }
 
     if (type === 'jumppad') {
-      const tileBase = new THREE.Mesh(
-        new THREE.BoxGeometry(padSize, 0.08, padSize),
+      // 1x1 Low-Mid Flush Spring Cuboid
+      const baseH = H * 0.62;
+      const baseGeo = new THREE.BoxGeometry(W, baseH, D);
+      const baseMesh = new THREE.Mesh(
+        baseGeo,
         new THREE.MeshStandardMaterial({
           color: 0x1e293b,
           roughness: 0.6,
           transparent: isGhost,
-          opacity: isGhost ? 0.45 : 0.88,
+          opacity: isGhost ? 0.55 : 1,
         })
       );
-      tileBase.position.y = 0.04;
-      root.add(tileBase);
+      baseMesh.position.y = baseH * 0.5;
+      root.add(baseMesh);
 
-      const r = cs * 0.41;
       const topPlate = new THREE.Group();
-      const padTop = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 0.9, r * 0.95, 0.14, 24),
+      const topSlab = new THREE.Mesh(
+        new THREE.BoxGeometry(W * 0.92, H * 0.38, D * 0.92),
         new THREE.MeshStandardMaterial({
           color: 0x0ea5e9,
           emissive: 0x38bdf8,
           emissiveIntensity: 0.55,
           roughness: 0.25,
           transparent: isGhost,
-          opacity: isGhost ? 0.65 : 1,
+          opacity: isGhost ? 0.68 : 1,
         })
       );
-      padTop.position.y = 0.26;
-      topPlate.add(padTop);
+      topSlab.position.y = baseH + H * 0.19;
+      topPlate.add(topSlab);
 
       const upCone = new THREE.Mesh(
-        new THREE.ConeGeometry(0.36, 0.58, 16),
+        new THREE.ConeGeometry(0.36, 0.56, 16),
         new THREE.MeshBasicMaterial({
           color: 0x7dd3fc,
           transparent: true,
-          opacity: isGhost ? 0.55 : 0.82,
+          opacity: isGhost ? 0.55 : 0.85,
         })
       );
-      upCone.position.y = 0.82;
+      upCone.position.y = H + 0.42;
       topPlate.add(upCone);
 
-      const springRing = new THREE.Mesh(
-        new THREE.TorusGeometry(r * 0.72, 0.045, 8, 24),
-        new THREE.MeshBasicMaterial({
-          color: 0x38bdf8,
-          transparent: true,
-          opacity: 0.7,
-        })
-      );
-      springRing.rotation.x = Math.PI / 2;
-      springRing.position.y = 0.52;
-      topPlate.add(springRing);
-
       root.add(topPlate);
-      return { type, root, topPlate };
+      return {
+        type,
+        spanCols: spec.spanCols,
+        spanRows: spec.spanRows,
+        root,
+        topPlate,
+      };
     }
 
-    // Spike Block (1x1 cell footprint, medium height 2.15)
-    const h = 2.15;
-    const cubeW = cs * 0.74;
+    // Spike Block: 1x1 Snug Red Hazard Cuboid (fits 100% flush inside W x D!)
     const spikeCoreMat = new THREE.MeshStandardMaterial({
       color: 0xdc2626,
       emissive: 0xef4444,
-      emissiveIntensity: 0.42,
-      roughness: 0.35,
+      emissiveIntensity: 0.4,
+      roughness: 0.38,
       transparent: isGhost,
       opacity: isGhost ? 0.6 : 1,
     });
-    const cubeGeo = new THREE.BoxGeometry(cubeW, h * 0.78, cubeW);
+    const cubeGeo = new THREE.BoxGeometry(W, H, D);
     const cube = new THREE.Mesh(cubeGeo, spikeCoreMat);
-    cube.position.y = h * 0.44;
+    cube.position.y = H * 0.5;
     root.add(cube);
 
-    const spikeConeMat = new THREE.MeshStandardMaterial({
+    // Roof spikes (inside cell footprint so side walls stay flush when stacked side-by-side)
+    const roofConeMat = new THREE.MeshStandardMaterial({
       color: 0xfca5a5,
       emissive: 0xf87171,
       emissiveIntensity: 0.35,
@@ -1046,21 +1182,15 @@ export class Scene3D {
       transparent: isGhost,
       opacity: isGhost ? 0.6 : 1,
     });
-    const coneGeo = new THREE.ConeGeometry(0.22, 0.46, 6);
-    const halfSpan = cubeW * 0.5 + 0.18;
-    const midY = h * 0.44;
-
-    const dirs = [
-      { pos: [halfSpan, midY, 0], rot: [0, 0, -Math.PI / 2] },
-      { pos: [-halfSpan, midY, 0], rot: [0, 0, Math.PI / 2] },
-      { pos: [0, midY, halfSpan], rot: [Math.PI / 2, 0, 0] },
-      { pos: [0, midY, -halfSpan], rot: [-Math.PI / 2, 0, 0] },
-      { pos: [0, h * 0.83 + 0.14, 0], rot: [0, 0, 0] },
-    ];
-    for (const d of dirs) {
-      const c = new THREE.Mesh(coneGeo, spikeConeMat);
-      c.position.set(d.pos[0], d.pos[1], d.pos[2]);
-      c.rotation.set(d.rot[0], d.rot[1], d.rot[2]);
+    const coneGeo = new THREE.ConeGeometry(0.24, 0.44, 4);
+    for (const [ox, oz] of [
+      [-0.52, -0.52],
+      [0.52, -0.52],
+      [-0.52, 0.52],
+      [0.52, 0.52],
+    ]) {
+      const c = new THREE.Mesh(coneGeo, roofConeMat);
+      c.position.set(ox, H + 0.2, oz);
       root.add(c);
     }
 
@@ -1072,15 +1202,23 @@ export class Scene3D {
         opacity: 0.95,
       })
     );
-    crackWire.position.copy(cube.position);
+    crackWire.position.y = H * 0.5;
     crackWire.visible = false;
     root.add(crackWire);
 
+    const darkEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(cubeGeo),
+      new THREE.LineBasicMaterial({ color: 0x7f1d1d })
+    );
+    darkEdges.position.y = H * 0.5;
+    root.add(darkEdges);
+
     return {
       type,
+      spanCols: spec.spanCols,
+      spanRows: spec.spanRows,
       root,
       spikeCoreMat,
-      spikeConeMat,
       crackWire,
     };
   }
@@ -1101,22 +1239,25 @@ export class Scene3D {
       return;
     }
 
+    const spec = FACILITY_SPECS[type];
     if (this.ghostType !== type || !this.ghostGroup) {
       if (this.ghostGroup) this.scene.remove(this.ghostGroup);
       const vis = this.buildFacilityMesh(type, true);
-      const cs = GRID.cellSize * 0.96;
+      const W = spec.spanCols * GRID.cellSize;
+      const D = spec.spanRows * GRID.cellSize;
       const validPlane = new THREE.Mesh(
-        new THREE.PlaneGeometry(cs, cs),
+        new THREE.PlaneGeometry(W, D),
         new THREE.MeshBasicMaterial({
           color: 0x22d3ee,
           side: THREE.DoubleSide,
           transparent: true,
-          opacity: 0.28,
+          opacity: 0.34,
+          depthTest: false,
         })
       );
       validPlane.name = 'validPlane';
       validPlane.rotation.x = -Math.PI / 2;
-      validPlane.position.y = 0.025;
+      validPlane.position.y = spec.height + 0.05;
       vis.root.add(validPlane);
 
       this.ghostGroup = vis.root;
@@ -1124,7 +1265,7 @@ export class Scene3D {
       this.scene.add(this.ghostGroup);
     }
 
-    const pos = cellToWorld(col, row);
+    const pos = spanToWorldCenter(col, row, spec.spanCols, spec.spanRows);
     this.ghostGroup.position.set(pos.x, 0, pos.z);
     this.ghostGroup.rotation.y = yaw;
 
@@ -1136,9 +1277,6 @@ export class Scene3D {
     }
   }
 
-  /**
-   * Renders the Smash Sector ("飛ばせる方向") from targetEnemy + adjustable Dotted 3D Trajectory ("点線の軌道").
-   */
   public updateSmashAimVisuals(
     opts: {
       enemyPos: Vec3;
@@ -1155,12 +1293,11 @@ export class Scene3D {
     this.aimGroup.visible = true;
     const { enemyPos, baseYaw, fanHalfAngle, traj } = opts;
 
-    // 1. Build exact 3D floor sector geometry from [baseYaw - fanHalfAngle .. baseYaw + fanHalfAngle]
-    const fanRadius = GRID.cellSize * 3.1;
-    const segs = 28;
+    const fanRadius = GRID.cellSize * 4.2;
+    const segs = 32;
     const fanPositions: number[] = [];
     const borderPts: THREE.Vector3[] = [];
-    const yFan = 0.16;
+    const yFan = 0.08;
 
     borderPts.push(new THREE.Vector3(enemyPos.x, yFan + 0.01, enemyPos.z));
 
@@ -1200,7 +1337,6 @@ export class Scene3D {
     this.fanBorderLine.geometry.dispose();
     this.fanBorderLine.geometry = new THREE.BufferGeometry().setFromPoints(borderPts);
 
-    // 2. Dotted 3D trajectory line + glowing 3D dot spheres across main & reflected paths
     const combinedDots: Vec3[] = [...traj.points, ...traj.reflectPoints.slice(1)];
     if (traj.points.length >= 2) {
       this.mainDottedLine.visible = true;
@@ -1210,9 +1346,16 @@ export class Scene3D {
       );
       this.mainDottedLine.computeLineDistances();
 
-      const stepStride = Math.max(1, Math.floor(combinedDots.length / this.dotMeshes.length));
+      const stepStride = Math.max(
+        1,
+        Math.floor(combinedDots.length / this.dotMeshes.length)
+      );
       let dotIdx = 0;
-      for (let pi = 1; pi < combinedDots.length && dotIdx < this.dotMeshes.length; pi += stepStride) {
+      for (
+        let pi = 1;
+        pi < combinedDots.length && dotIdx < this.dotMeshes.length;
+        pi += stepStride
+      ) {
         const pt = combinedDots[pi];
         const dm = this.dotMeshes[dotIdx++];
         dm.visible = true;
@@ -1238,14 +1381,14 @@ export class Scene3D {
     }
 
     if (traj.hitPoint) {
-      this.hitMarkerRing.visible = true;
-      this.hitMarkerRing.position.set(
+      this.hitBullseyeGroup.visible = true;
+      this.hitBullseyeGroup.position.set(
         traj.hitPoint.x,
-        Math.max(0.06, traj.hitPoint.y),
+        Math.max(0.45, traj.hitPoint.y),
         traj.hitPoint.z
       );
     } else {
-      this.hitMarkerRing.visible = false;
+      this.hitBullseyeGroup.visible = false;
     }
   }
 
@@ -1370,13 +1513,16 @@ export class Scene3D {
         this.unitVisuals.set(u.id, vis);
       }
 
-      // If this unit is currently being moved in Action phase preview, render it at previewDest!
       let drawX = u.x;
       let drawY = u.y;
       let drawZ = u.z;
       let drawYaw = u.yaw;
 
-      if (previewDest && previewDest.unitId === u.id && phase === 'action') {
+      if (
+        previewDest &&
+        previewDest.unitId === u.id &&
+        (phase === 'tactics' || phase === 'smash_aim')
+      ) {
         const p = cellToWorld(previewDest.col, previewDest.row);
         drawX = p.x;
         drawY = 0;
@@ -1384,9 +1530,8 @@ export class Scene3D {
         drawYaw = previewDest.yaw;
       }
 
-      // Add short lunge offset when attacking / linking
       if (u.lungeTimer > 0) {
-        const kick = Math.sin((u.lungeTimer / 0.22) * Math.PI) * 0.72;
+        const kick = Math.sin((u.lungeTimer / 0.24) * Math.PI) * 0.76;
         drawX += u.lungeDirX * kick;
         drawZ += u.lungeDirZ * kick;
       }
@@ -1410,19 +1555,19 @@ export class Scene3D {
         vis.targetRing.scale.setScalar(1 + Math.sin(this.elapsed * 8) * 0.1);
       }
 
-      // Follow-up zone opacity: allies in OTHER cells glow ready; active attacker's own zone dimmed during attack
       const isFriendly = u.owner === activePlayer;
-      const isSelectedAttacker = phase === 'action' && u.id === selectedUnitId;
+      const isSelectedAttacker =
+        (phase === 'tactics' || phase === 'smash_aim') && u.id === selectedUnitId;
       const readyFactor =
         phase === 'placement'
           ? 1.05
           : isSelectedAttacker
-          ? 0.25
+          ? 0.18
           : isFriendly && !u.followUpUsed
           ? 1.0 + Math.sin(this.elapsed * 4.5) * 0.12
           : isFriendly && u.followUpUsed
           ? 0.2
-          : 0.36;
+          : 0.34;
 
       for (let mi = 0; mi < vis.followMaterials.length; mi++) {
         const mat = vis.followMaterials[mi];
@@ -1441,7 +1586,6 @@ export class Scene3D {
         mat.opacity = baseOp * readyFactor;
       }
 
-      // Ground Y=0 drop shadow
       vis.shadowMesh.position.set(drawX, 0.022, drawZ);
       const baseShadowSize = u.radius * 2.4;
       const shrink = 1 / (1 + drawY * 0.15);
@@ -1468,7 +1612,6 @@ export class Scene3D {
       }
     }
 
-    // Sync 1x1 cell facilities
     const liveFacIds = new Set<string>();
     for (const f of facilities) {
       if (f.durability <= 0) continue;
@@ -1489,26 +1632,24 @@ export class Scene3D {
           mat.opacity = 0.35 + wave * 0.65;
         }
       } else if (f.type === 'jumppad' && fvis.topPlate) {
-        const kick = f.animTimer > 0 ? Math.sin((f.animTimer / 0.4) * Math.PI) * 0.42 : 0;
-        const bob = Math.sin(this.elapsed * 3.5) * 0.035;
+        const kick =
+          f.animTimer > 0 ? Math.sin((f.animTimer / 0.4) * Math.PI) * 0.38 : 0;
+        const bob = Math.sin(this.elapsed * 3.5) * 0.03;
         fvis.topPlate.position.y = kick + bob;
       } else if (f.type === 'bumper' && fvis.bumperFrontMat) {
-        fvis.bumperFrontMat.emissiveIntensity = f.animTimer > 0 ? 1.5 : 0.68;
-      } else if (f.type === 'spike' && fvis.spikeCoreMat && fvis.spikeConeMat && fvis.crackWire) {
+        fvis.bumperFrontMat.emissiveIntensity = f.animTimer > 0 ? 1.5 : 0.65;
+      } else if (f.type === 'spike' && fvis.spikeCoreMat && fvis.crackWire) {
         if (f.durability === 1) {
           const pulse = 0.65 + Math.sin(this.elapsed * 14) * 0.35;
           fvis.spikeCoreMat.color.setHex(0xf97316);
           fvis.spikeCoreMat.emissive.setHex(0xfacc15);
           fvis.spikeCoreMat.emissiveIntensity = pulse;
-          fvis.spikeConeMat.color.setHex(0xfef08a);
           fvis.crackWire.visible = true;
-          fvis.root.scale.setScalar(1.0 + Math.sin(this.elapsed * 18) * 0.03);
         } else {
           fvis.spikeCoreMat.color.setHex(0xdc2626);
           fvis.spikeCoreMat.emissive.setHex(0xef4444);
-          fvis.spikeCoreMat.emissiveIntensity = 0.42;
+          fvis.spikeCoreMat.emissiveIntensity = 0.4;
           fvis.crackWire.visible = false;
-          fvis.root.scale.setScalar(1);
         }
       }
     }
@@ -1533,33 +1674,103 @@ export class Scene3D {
 
     this.applyCameraTransform(dt);
 
+    // TPS: make solid cuboids standing between the camera and attacker/target semi-transparent
+    this.updateTpsOcclusion(facilities);
+    // Keep 3D hit bullseye facing camera & pulse gently
+    if (this.hitBullseyeGroup.visible) {
+      this.hitBullseyeGroup.quaternion.copy(this.camera.quaternion);
+      const s = 1 + Math.sin(this.elapsed * 7) * 0.08;
+      this.hitBullseyeGroup.scale.setScalar(s);
+    }
+
+    // Fade near-side / behind-camera outer walls so TPS & Overview are never obstructed
     const camDir = new THREE.Vector3()
-      .subVectors(this.lookTarget, this.camera.position)
+      .subVectors(this.currentLookAt, this.camera.position)
       .normalize();
     for (const wp of this.wallPanels) {
       const dot = camDir.dot(wp.normal);
+      const distToWall = this.camera.position.distanceTo(wp.pos);
       const mat = wp.mesh.material as THREE.MeshBasicMaterial;
-      mat.opacity = dot > 0.15 ? 0.035 : 0.15;
+      if (dot > 0.1 || (this.cameraMode === 'tps' && distToWall < 9.5 && dot > -0.25)) {
+        mat.opacity = 0.02;
+      } else {
+        mat.opacity = 0.16;
+      }
     }
 
     this.renderer.render(this.scene, this.camera);
   }
 
+  private tpsEnemyPos = new THREE.Vector3();
+  private tpsAttackerPos = new THREE.Vector3();
+
+  private updateTpsOcclusion(facilities: FacilityState[]): void {
+    const cam = this.camera.position;
+    for (const f of facilities) {
+      const fvis = this.facilityVisuals.get(f.id);
+      if (!fvis) continue;
+      if (f.type !== 'bumper' && f.type !== 'block' && f.type !== 'spike') continue;
+
+      let occluding = false;
+      if (this.cameraMode === 'tps' && f.height > 1.2) {
+        // Is the cuboid centre near the segment camera -> enemy, and closer to the camera than the enemy?
+        const sx = this.tpsEnemyPos.x - cam.x;
+        const sz = this.tpsEnemyPos.z - cam.z;
+        const segLen2 = sx * sx + sz * sz;
+        if (segLen2 > 0.01) {
+          let t = ((f.x - cam.x) * sx + (f.z - cam.z) * sz) / segLen2;
+          t = Math.max(0, Math.min(1, t));
+          const px = cam.x + sx * t;
+          const pz = cam.z + sz * t;
+          const reach = Math.max(f.width, f.depth) * 0.5 + 0.6;
+          const nearSeg = Math.hypot(f.x - px, f.z - pz) < reach;
+          // Ignore cuboids at/behind the target enemy (those are the intended backdrop)
+          const beyond = t >= 0.98;
+          occluding = nearSeg && !beyond;
+        }
+      }
+
+      const targetOpacity = occluding ? 0.2 : 1;
+      fvis.root.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const mat = mesh.material as THREE.MeshStandardMaterial;
+        if (!mat || mat.type !== 'MeshStandardMaterial') return;
+        mat.transparent = occluding;
+        mat.opacity = targetOpacity;
+        mat.depthWrite = !occluding;
+      });
+    }
+  }
+
   private applyCameraTransform(dt: number): void {
-    let dTheta = this.targetTheta - this.theta;
-    while (dTheta > Math.PI) dTheta -= Math.PI * 2;
-    while (dTheta < -Math.PI) dTheta += Math.PI * 2;
+    const smooth = dt > 0 ? 1 - Math.exp(-10.5 * dt) : 1;
 
-    const smooth = dt > 0 ? 1 - Math.exp(-9 * dt) : 1;
-    this.theta += dTheta * smooth;
-    this.phi += (this.targetPhi - this.phi) * smooth;
-    this.distance += (this.targetDistance - this.distance) * smooth;
+    if (this.cameraMode === 'overview') {
+      let dTheta = this.targetTheta - this.theta;
+      while (dTheta > Math.PI) dTheta -= Math.PI * 2;
+      while (dTheta < -Math.PI) dTheta += Math.PI * 2;
 
-    const sinPhi = Math.sin(this.phi);
-    const cosPhi = Math.cos(this.phi);
-    const cx = this.lookTarget.x + this.distance * sinPhi * Math.sin(this.theta);
-    const cy = this.lookTarget.y + this.distance * cosPhi;
-    const cz = this.lookTarget.z + this.distance * sinPhi * Math.cos(this.theta);
+      this.theta += dTheta * smooth;
+      this.phi += (this.targetPhi - this.phi) * smooth;
+      this.distance += (this.targetDistance - this.distance) * smooth;
+
+      const sinPhi = Math.sin(this.phi);
+      const cosPhi = Math.cos(this.phi);
+      const desiredPos = new THREE.Vector3(
+        this.distance * sinPhi * Math.sin(this.theta),
+        0.5 + this.distance * cosPhi,
+        this.distance * sinPhi * Math.cos(this.theta)
+      );
+      const desiredLook = new THREE.Vector3(0, 0.5, 0);
+
+      this.currentCamPos.lerp(desiredPos, smooth);
+      this.currentLookAt.lerp(desiredLook, smooth);
+    } else {
+      // TPS mode behind attacker!
+      this.currentCamPos.lerp(this.tpsTargetPos, smooth);
+      this.currentLookAt.lerp(this.tpsTargetLook, smooth);
+    }
 
     let sx = 0;
     let sy = 0;
@@ -1572,7 +1783,11 @@ export class Scene3D {
       if (this.shakeIntensity < 0.01) this.shakeIntensity = 0;
     }
 
-    this.camera.position.set(cx + sx, cy + sy, cz + sz);
-    this.camera.lookAt(this.lookTarget);
+    this.camera.position.set(
+      this.currentCamPos.x + sx,
+      this.currentCamPos.y + sy,
+      this.currentCamPos.z + sz
+    );
+    this.camera.lookAt(this.currentLookAt);
   }
 }
