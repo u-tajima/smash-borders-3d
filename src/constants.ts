@@ -70,6 +70,7 @@ export function isValidCell(col: number, row: number): boolean {
 }
 
 export const PHYSICS = {
+  fixedDt: 1 / 60, // Deterministic fixed step shared identically by trajectory preview & live physics!
   gravity: -28.0,
   groundFrictionExp: 2.35,
   groundFrictionLinear: 4.8,
@@ -79,6 +80,12 @@ export const PHYSICS = {
   comboBounceDownSpeed: 4.5,
   maxTurnDurationSec: 10.5,
   subSteps: 4,
+};
+
+export const AIM_RANGE = {
+  min: 0.28,
+  max: 1.28,
+  default: 0.85,
 };
 
 export const TEAM_COLORS = {
@@ -511,36 +518,41 @@ export function savePlayerConfig(mapIdx: number, squad: UnitType[]): void {
 export const TIMING_ZONES: {
   minVal: number;
   grade: SmashTimingGrade;
-  speedMult: number;
+  decayMult: number;
+  bounceBonus: number;
   damageMult: number;
   color: string;
 }[] = [
   {
     minVal: 0.88,
     grade: 'PERFECT',
-    speedMult: 1.32,
+    decayMult: 0.52,
+    bounceBonus: 0.11,
     damageMult: 1.45,
     color: '#ef4444',
   },
   {
     minVal: 0.66,
     grade: 'GREAT',
-    speedMult: 1.15,
+    decayMult: 0.74,
+    bounceBonus: 0.05,
     damageMult: 1.22,
     color: '#facc15',
   },
   {
     minVal: 0.34,
     grade: 'GOOD',
-    speedMult: 1.0,
+    decayMult: 1.0,
+    bounceBonus: 0.0,
     damageMult: 1.0,
     color: '#38bdf8',
   },
   {
     minVal: 0.0,
     grade: 'BAD',
-    speedMult: 0.76,
-    damageMult: 0.8,
+    decayMult: 1.42,
+    bounceBonus: -0.06,
+    damageMult: 0.78,
     color: '#cbd5e1',
   },
 ];
@@ -550,7 +562,8 @@ export function evaluateTimingGauge(val01: number): TimingJudgement {
     if (val01 >= z.minVal) {
       return {
         grade: z.grade,
-        speedMult: z.speedMult,
+        decayMult: z.decayMult,
+        bounceBonus: z.bounceBonus,
         damageMult: z.damageMult,
         color: z.color,
       };
@@ -559,7 +572,8 @@ export function evaluateTimingGauge(val01: number): TimingJudgement {
   const last = TIMING_ZONES[TIMING_ZONES.length - 1];
   return {
     grade: last.grade,
-    speedMult: last.speedMult,
+    decayMult: last.decayMult,
+    bounceBonus: last.bounceBonus,
     damageMult: last.damageMult,
     color: last.color,
   };

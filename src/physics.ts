@@ -1,4 +1,5 @@
 import {
+  AIM_RANGE,
   cellToWorld,
   FACILITY_SPECS,
   FOLLOW_ZONES,
@@ -20,6 +21,7 @@ import {
   ReachableCell,
   TimingJudgement,
   TrajectoryResult,
+  TrajectoryTriggerKind,
   UnitState,
   Vec3,
 } from './types';
@@ -871,6 +873,11 @@ export class PhysicsWorld {
     mover.vx = dirX * hSpeed;
     mover.vz = dirZ * hSpeed;
     mover.vy = upVy;
+    mover.wallHitCooldown = 0;
+    mover.groundBounceCooldown = 0;
+    mover.hasImpactedOnce = false;
+    mover.postImpactDecayScale = 1.0;
+    mover.postImpactBounceBonus = 0;
     mover.panelCooldowns[`fac_${trap.id}`] = 0.55;
 
     ctx.combo = 1;
@@ -927,6 +934,11 @@ export class PhysicsWorld {
     mover.vx = dirX * hSpeed;
     mover.vz = dirZ * hSpeed;
     mover.vy = upVy;
+    mover.wallHitCooldown = 0;
+    mover.groundBounceCooldown = 0;
+    mover.hasImpactedOnce = false;
+    mover.postImpactDecayScale = 1.0;
+    mover.postImpactBounceBonus = 0;
 
     ctx.combo = 1;
     const rawDmg = watcher.type === 'sniper' ? 155 : 175;
@@ -955,6 +967,7 @@ export class PhysicsWorld {
     attacker: UnitState,
     targetEnemy: UnitState,
     aimYaw: number,
+    aimRangeRatio: number,
     timing: TimingJudgement,
     ctx: TurnPhysicsContext,
     allUnits: UnitState[] = [],
@@ -1015,21 +1028,32 @@ export class PhysicsWorld {
       }
     }
 
+    // Initial velocity depends ONLY on aimYaw + aimRangeRatio so the shot ALWAYS tracks the dotted preview!
+    // Timing grade (PERFECT/GREAT/GOOD/BAD) boosts Damage + reduces post-impact velocity decay & boosts bounce retention.
+    const rScale = clamp(aimRangeRatio, AIM_RANGE.min, AIM_RANGE.max);
     const kbScale =
       targetEnemy.knockbackResist / Math.pow(targetEnemy.mass, 0.28);
     const flankKbMult = flanked ? 1.16 : frontalBraced ? 0.78 : 1.0;
-    const hSpeed =
-      spec.smashHorizontalSpeed * kbScale * timing.speedMult * flankKbMult;
+    const hSpeed = spec.smashHorizontalSpeed * kbScale * flankKbMult * rScale;
     const upFactor = targetEnemy.isAnchor ? 0.45 : 1.0;
+    const vyScale = clamp(0.55 + 0.45 * rScale, 0.65, 1.16);
 
     targetEnemy.flying = true;
     targetEnemy.vx = dirX * hSpeed;
     targetEnemy.vz = dirZ * hSpeed;
-    targetEnemy.vy =
-      spec.smashUpwardVy *
-      upFactor *
-      clamp(0.85 + (timing.speedMult - 1) * 0.5, 0.72, 1.25);
+    targetEnemy.vy = spec.smashUpwardVy * upFactor * vyScale;
     targetEnemy.yaw = Math.atan2(-dirX, -dirZ);
+    targetEnemy.slamBounceBoost = false;
+    targetEnemy.wallHitCooldown = 0;
+    targetEnemy.groundBounceCooldown = 0;
+    targetEnemy.hasImpactedOnce = false;
+    targetEnemy.postImpactDecayScale = timing.decayMult;
+    targetEnemy.postImpactBounceBonus = timing.bounceBonus;
+    if (!silentPreview) {
+      targetEnemy.panelCooldowns = {};
+      targetEnemy.facilityTriggerCounts = {};
+      targetEnemy.unitHitCooldowns = {};
+    }
 
     ctx.combo = 1;
     const highGroundBonus = attacker.y > 1.0 && attacker.isRanged ? 1.12 : 1.0;
@@ -1176,7 +1200,10 @@ export class PhysicsWorld {
 
         if (u.y > 0.001 || Math.abs(u.vy) > 0.001) {
           u.vy += PHYSICS.gravity * subDt;
-          const airDamp = Math.exp(-PHYSICS.airDragPerSec * overtimeFactor * subDt);
+          const decayScale = u.hasImpactedOnce ? u.postImpactDecayScale : 1.0;
+          const airDamp = Math.exp(
+            -PHYSICS.airDragPerSec * decayScale * overtimeFactor * subDt
+          );
           u.vx *= airDamp;
           u.vz *= airDamp;
         }
@@ -1187,10 +1214,16 @@ export class PhysicsWorld {
 
         if (u.y <= 0) {
           u.y = 0;
+          u.hasImpactedOnce = true;
           if (u.vy < -PHYSICS.minBounceDownSpeed) {
             const impactSpeed = -u.vy;
             const spec = UNIT_SPECS[u.type];
-            const rest = u.slamBounceBoost ? 0.8 : spec.restitution;
+            const rest = clamp(
+              (u.slamBounceBoost ? 0.8 : spec.restitution) +
+                u.postImpactBounceBonus,
+              0.3,
+              0.92
+            );
             const hadSlam = u.slamBounceBoost;
             u.slamBounceBoost = false;
             u.vy = impactSpeed * rest;
@@ -1229,17 +1262,19 @@ export class PhysicsWorld {
         let hitNx = 0;
         let hitNz = 0;
 
+        const wallRest = clamp(0.85 + u.postImpactBounceBonus * 0.75, 0.75, 0.96);
+
         if (u.x > maxX) {
           u.x = maxX;
           if (u.vx > 0) {
-            u.vx = -u.vx * 0.85;
+            u.vx = -u.vx * wallRest;
             hitWall = true;
             hitNx = -1;
           }
         } else if (u.x < -maxX) {
           u.x = -maxX;
           if (u.vx < 0) {
-            u.vx = -u.vx * 0.85;
+            u.vx = -u.vx * wallRest;
             hitWall = true;
             hitNx = 1;
           }
@@ -1248,20 +1283,21 @@ export class PhysicsWorld {
         if (u.z > maxZ) {
           u.z = maxZ;
           if (u.vz > 0) {
-            u.vz = -u.vz * 0.85;
+            u.vz = -u.vz * wallRest;
             hitWall = true;
             hitNz = -1;
           }
         } else if (u.z < -maxZ) {
           u.z = -maxZ;
           if (u.vz < 0) {
-            u.vz = -u.vz * 0.85;
+            u.vz = -u.vz * wallRest;
             hitWall = true;
             hitNz = 1;
           }
         }
 
         if (hitWall) {
+          u.hasImpactedOnce = true;
           const speedAfter = Math.hypot(u.vx, u.vz, u.vy);
           if (u.wallHitCooldown <= 0 && speedAfter > 2.2) {
             u.wallHitCooldown = 0.14;
@@ -1346,9 +1382,13 @@ export class PhysicsWorld {
   ): void {
     const hs = Math.hypot(u.vx, u.vz);
     if (hs <= 0) return;
-    const expDamp = Math.exp(-PHYSICS.groundFrictionExp * overtimeFactor * subDt);
+    const decayScale = u.hasImpactedOnce ? u.postImpactDecayScale : 1.0;
+    const expDamp = Math.exp(
+      -PHYSICS.groundFrictionExp * decayScale * overtimeFactor * subDt
+    );
     const nextHs =
-      hs * expDamp - PHYSICS.groundFrictionLinear * overtimeFactor * subDt;
+      hs * expDamp -
+      PHYSICS.groundFrictionLinear * decayScale * overtimeFactor * subDt;
     if (nextHs <= PHYSICS.stopSpeedThreshold) {
       u.vx = 0;
       u.vz = 0;
@@ -1439,6 +1479,7 @@ export class PhysicsWorld {
         Math.abs(u.z - f.z) <= hd + u.radius * 0.2
       ) {
         this.revealFacility(f);
+        u.hasImpactedOnce = true;
         u.panelCooldowns[cdKey] = 0.5;
         u.facilityTriggerCounts[cdKey] = trigCount + 1;
         f.animTimer = 0.45;
@@ -1479,6 +1520,7 @@ export class PhysicsWorld {
         Math.abs(u.z - f.z) <= hd + u.radius * 0.15
       ) {
         this.revealFacility(f);
+        u.hasImpactedOnce = true;
         u.panelCooldowns[cdKey] = 0.36;
         u.facilityTriggerCounts[cdKey] = trigCount + 1;
         f.animTimer = 0.35;
@@ -1531,6 +1573,7 @@ export class PhysicsWorld {
         Math.abs(u.z - f.z) <= hd + u.radius * 0.2
       ) {
         this.revealFacility(f);
+        u.hasImpactedOnce = true;
         u.panelCooldowns[cdKey] = 0.44;
         u.facilityTriggerCounts[cdKey] = trigCount + 1;
         f.animTimer = 0.4;
@@ -1573,6 +1616,7 @@ export class PhysicsWorld {
 
     if (overRoof && prevY >= f.height - 0.12 && u.vy <= 0) {
       this.revealFacility(f);
+      u.hasImpactedOnce = true;
       u.y = f.height;
       const impactDown = -u.vy;
 
@@ -1593,7 +1637,12 @@ export class PhysicsWorld {
       }
 
       if (impactDown >= PHYSICS.minBounceDownSpeed) {
-        const rest = u.slamBounceBoost ? 0.8 : UNIT_SPECS[u.type].restitution;
+        const rest = clamp(
+          (u.slamBounceBoost ? 0.8 : UNIT_SPECS[u.type].restitution) +
+            u.postImpactBounceBonus,
+          0.32,
+          0.92
+        );
         u.slamBounceBoost = false;
         u.vy = impactDown * rest;
 
@@ -1634,6 +1683,7 @@ export class PhysicsWorld {
     if (distSq >= u.radius * u.radius) return;
 
     this.revealFacility(f);
+    u.hasImpactedOnce = true;
 
     const penLeft = Math.abs(u.x - minX);
     const penRight = Math.abs(maxX - u.x);
@@ -1669,7 +1719,8 @@ export class PhysicsWorld {
 
     if (f.type === 'hq') {
       if (vn < 0) {
-        const outSpd = Math.max(-vn * 0.88, 9.5 * u.knockbackResist);
+        const hqRest = clamp(0.88 + u.postImpactBounceBonus * 0.75, 0.78, 0.98);
+        const outSpd = Math.max(-vn * hqRest, 9.5 * u.knockbackResist);
         const tx = u.vx - vn * nx;
         const tz = u.vz - vn * nz;
         u.vx = tx * 0.9 + nx * outSpd;
@@ -1734,8 +1785,9 @@ export class PhysicsWorld {
           });
         }
       } else if (vn < 0) {
-        u.vx -= 1.85 * vn * nx;
-        u.vz -= 1.85 * vn * nz;
+        const sideBounce = 1 + clamp(0.85 + u.postImpactBounceBonus * 0.75, 0.76, 0.96);
+        u.vx -= sideBounce * vn * nx;
+        u.vz -= sideBounce * vn * nz;
         if (!u.panelCooldowns[cdKey] && Math.hypot(u.vx, u.vz) > 2.2) {
           u.panelCooldowns[cdKey] = 0.14;
           ctx.combo += 1;
@@ -1753,8 +1805,9 @@ export class PhysicsWorld {
 
     if (f.type === 'block' || f.type === 'tower') {
       if (vn < 0) {
-        u.vx -= 1.88 * vn * nx;
-        u.vz -= 1.88 * vn * nz;
+        const blockBounce = 1 + clamp(0.88 + u.postImpactBounceBonus * 0.75, 0.78, 0.98);
+        u.vx -= blockBounce * vn * nx;
+        u.vz -= blockBounce * vn * nz;
         f.animTimer = 0.2;
         if (!u.panelCooldowns[cdKey] && Math.hypot(u.vx, u.vz) > 2.2) {
           u.panelCooldowns[cdKey] = 0.14;
@@ -2166,6 +2219,7 @@ export class PhysicsWorld {
             Math.abs(enemy.y - ally.y) <= maxH
           ) {
             ally.followUpUsed = true;
+            enemy.hasImpactedOnce = true;
             ctx.followUpsThisTurn += 1;
             ctx.combo += 1;
 
@@ -2221,6 +2275,7 @@ export class PhysicsWorld {
 
           if (inLaser || inCell) {
             ally.followUpUsed = true;
+            enemy.hasImpactedOnce = true;
             ctx.followUpsThisTurn += 1;
             ctx.combo += 1;
 
@@ -2251,6 +2306,7 @@ export class PhysicsWorld {
             enemy.y <= ally.y + FOLLOW_ZONES.tricker.maxEnemyBottomY
           ) {
             ally.followUpUsed = true;
+            enemy.hasImpactedOnce = true;
             ctx.followUpsThisTurn += 1;
             ctx.combo += 1;
 
@@ -2293,6 +2349,7 @@ export class PhysicsWorld {
             enemy.y >= ally.y - 0.5
           ) {
             ally.followUpUsed = true;
+            enemy.hasImpactedOnce = true;
             ctx.followUpsThisTurn += 1;
             ctx.combo += 1;
 
@@ -2406,6 +2463,7 @@ export class PhysicsWorld {
         const flyingEnemy = a.flying ? a : b;
         const outNx = a.flying ? -nx : nx;
         const outNz = a.flying ? -nz : nz;
+        flyingEnemy.hasImpactedOnce = true;
 
         flyingEnemy.x = clamp(
           flyingEnemy.x + outNx * overlap,
@@ -2420,8 +2478,10 @@ export class PhysicsWorld {
 
         const vn = flyingEnemy.vx * outNx + flyingEnemy.vz * outNz;
         if (vn < 0) {
-          flyingEnemy.vx -= 1.82 * vn * outNx;
-          flyingEnemy.vz -= 1.82 * vn * outNz;
+          const bounceK =
+            1 + clamp(0.82 + flyingEnemy.postImpactBounceBonus * 0.75, 0.74, 0.94);
+          flyingEnemy.vx -= bounceK * vn * outNx;
+          flyingEnemy.vz -= bounceK * vn * outNz;
         }
       }
     }
@@ -2439,6 +2499,7 @@ export class PhysicsWorld {
   ): void {
     const maxW = GRID.halfWidth;
     const maxD = GRID.halfDepth;
+    mover.hasImpactedOnce = true;
 
     if (stationaryTeammate.isAnchor) {
       const safeSep = mover.radius + stationaryTeammate.radius + 0.32;
@@ -2488,6 +2549,11 @@ export class PhysicsWorld {
 
     const moverSpeed = Math.hypot(mover.vx, mover.vz);
     stationaryTeammate.flying = true;
+    stationaryTeammate.hasImpactedOnce = true;
+    stationaryTeammate.postImpactDecayScale = mover.postImpactDecayScale;
+    stationaryTeammate.postImpactBounceBonus = mover.postImpactBounceBonus;
+    stationaryTeammate.wallHitCooldown = 0;
+    stationaryTeammate.groundBounceCooldown = 0;
     const launchSpd =
       Math.max(moverSpeed * 0.92, 16.0) * stationaryTeammate.knockbackResist;
     stationaryTeammate.vx = nx * launchSpd;
@@ -2618,7 +2684,8 @@ export class PhysicsWorld {
     targetEnemy: UnitState,
     aimYaw: number,
     allUnits: UnitState[],
-    facilities: FacilityState[]
+    facilities: FacilityState[],
+    aimRangeRatio: number = AIM_RANGE.default
   ): TrajectoryResult {
     const points: Vec3[] = [];
     const reflectPoints: Vec3[] = [];
@@ -2638,26 +2705,31 @@ export class PhysicsWorld {
     const simUnits: UnitState[] = allUnits
       .filter((u) => u.owner === viewer || isEnemyUnitVisible(u, viewer, vSet))
       .map((u) => {
-        if (u.id === attacker.id) {
-          const p = cellToWorld(destCol, destRow);
-          return {
-            ...u,
-            col: destCol,
-            row: destRow,
-            x: p.x,
-            y: destElev,
-            z: p.z,
-            panelCooldowns: {},
-            facilityTriggerCounts: {},
-            unitHitCooldowns: {},
-          };
-        }
-        return {
+        const cleanUnit: UnitState = {
           ...u,
+          flying: false,
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          slamBounceBoost: false,
+          wallHitCooldown: 0,
+          groundBounceCooldown: 0,
+          hasImpactedOnce: false,
+          postImpactDecayScale: 1.0,
+          postImpactBounceBonus: 0,
           panelCooldowns: {},
           facilityTriggerCounts: {},
           unitHitCooldowns: {},
         };
+        if (u.id === attacker.id) {
+          const p = cellToWorld(destCol, destRow);
+          cleanUnit.col = destCol;
+          cleanUnit.row = destRow;
+          cleanUnit.x = p.x;
+          cleanUnit.y = destElev;
+          cleanUnit.z = p.z;
+        }
+        return cleanUnit;
       });
 
     const simFacs: FacilityState[] = facilities.map((f) => {
@@ -2682,6 +2754,8 @@ export class PhysicsWorld {
         reflectPoints,
         hitsEnemyHq: false,
         landingCell: null,
+        triggerKind: 'none',
+        triggerLabel: null,
       };
     }
     simEnemy.hp = 999999;
@@ -2696,7 +2770,8 @@ export class PhysicsWorld {
 
     const previewTiming: TimingJudgement = {
       grade: 'GOOD',
-      speedMult: 1.0,
+      decayMult: 1.0,
+      bounceBonus: 0.0,
       damageMult: 1.0,
       color: '#38bdf8',
     };
@@ -2704,6 +2779,7 @@ export class PhysicsWorld {
       simAttacker,
       simEnemy,
       aimYaw,
+      aimRangeRatio,
       previewTiming,
       ctx,
       simUnits,
@@ -2718,16 +2794,23 @@ export class PhysicsWorld {
       z: simEnemy.z,
     });
 
-    const dtStep = 0.015;
-    const maxSteps = 120;
+    // Exact same fixed timestep as live stepPhysicsPhase -> guaranteed 1:1 trajectory match!
+    const dtStep = PHYSICS.fixedDt;
+    const maxSteps = 135;
+    const reflectStepCount = 24;
+    const allPreviewEvents: PhysicsEvent[] = [];
 
     for (let i = 0; i < maxSteps; i++) {
       const prevVx = simEnemy.vx;
       const prevVz = simEnemy.vz;
       const prevVy = simEnemy.vy;
       const prevY = simEnemy.y;
+      const prevImpacted = simEnemy.hasImpactedOnce;
 
       const { events } = this.step(dtStep, simUnits, simFacs, ctx);
+      for (const ev of events) {
+        allPreviewEvents.push(ev);
+      }
 
       const curPt = {
         x: simEnemy.x,
@@ -2745,6 +2828,8 @@ export class PhysicsWorld {
           e.kind === 'hq_crash' ||
           e.kind === 'anchor_stop' ||
           e.kind === 'spring_trap' ||
+          e.kind === 'jumppad' ||
+          e.kind === 'accel' ||
           e.kind === 'wall' ||
           e.kind === 'roof_bounce' ||
           e.kind === 'bumper_front' ||
@@ -2758,18 +2843,36 @@ export class PhysicsWorld {
           e.kind === 'enemy_chain'
       );
 
-      if (impactEv) {
-        hitPoint = impactEv.position
+      const firstSilentImpact = !prevImpacted && simEnemy.hasImpactedOnce;
+      const groundLanded =
+        i > 4 &&
+        ((prevY > 0.02 && simEnemy.y <= 0.01) ||
+          (prevVy < -1.0 && simEnemy.vy >= 0 && simEnemy.y < 0.45));
+
+      if (impactEv || firstSilentImpact || groundLanded) {
+        const landedOnFlat =
+          !impactEv &&
+          (groundLanded || (prevVy <= 0 && simEnemy.vy >= 0 && Math.abs(simEnemy.y - prevY) < 0.35));
+        hitPoint = impactEv?.position
           ? { ...impactEv.position }
+          : landedOnFlat
+          ? { x: simEnemy.x, y: Math.max(0.08, simEnemy.y), z: simEnemy.z }
           : { ...curPt };
         hitNormal =
-          impactEv.kind === 'roof_bounce'
+          landedOnFlat ||
+          impactEv?.kind === 'roof_bounce' ||
+          impactEv?.kind === 'jumppad' ||
+          impactEv?.kind === 'accel' ||
+          impactEv?.kind === 'spring_trap'
             ? { x: 0, y: 1, z: 0 }
             : { x: -(prevVx || 0), y: 0, z: -(prevVz || 1) };
 
         reflectPoints.push({ ...curPt });
-        for (let r = 0; r < 14; r++) {
+        for (let r = 0; r < reflectStepCount; r++) {
           const res = this.step(dtStep, simUnits, simFacs, ctx);
+          for (const ev of res.events) {
+            allPreviewEvents.push(ev);
+          }
           if (res.events.some((e) => e.kind === 'hq_crash')) hitsEnemyHq = true;
           reflectPoints.push({
             x: simEnemy.x,
@@ -2781,34 +2884,76 @@ export class PhysicsWorld {
       }
 
       if (
-        i > 4 &&
-        ((prevY > 0.02 && simEnemy.y <= 0.01) ||
-          (prevVy < -1.0 && simEnemy.vy >= 0 && simEnemy.y < 0.45))
+        Math.hypot(simEnemy.vx, simEnemy.vz) < 0.25 &&
+        Math.abs(simEnemy.vy) < 0.08
       ) {
-        hitPoint = { x: simEnemy.x, y: 0.08, z: simEnemy.z };
-        hitNormal = { x: 0, y: 1, z: 0 };
-
-        reflectPoints.push({ ...curPt });
-        for (let r = 0; r < 12; r++) {
-          const res = this.step(dtStep, simUnits, simFacs, ctx);
-          if (res.events.some((e) => e.kind === 'hq_crash')) hitsEnemyHq = true;
-          reflectPoints.push({
-            x: simEnemy.x,
-            y: simEnemy.y + centerOffset,
-            z: simEnemy.z,
-          });
-        }
-        break;
-      }
-
-      if (Math.hypot(simEnemy.vx, simEnemy.vz) < 0.25 && simEnemy.y <= 0.02) {
-        hitPoint = { x: simEnemy.x, y: 0.08, z: simEnemy.z };
+        hitPoint = { x: simEnemy.x, y: Math.max(0.08, simEnemy.y), z: simEnemy.z };
         hitNormal = { x: 0, y: 1, z: 0 };
         break;
       }
     }
 
+    const comboEv = allPreviewEvents.find(
+      (e) =>
+        e.kind === 'follow_tricker' ||
+        e.kind === 'follow_sniper' ||
+        e.kind === 'follow_power' ||
+        e.kind === 'follow_tank' ||
+        e.kind === 'enemy_chain'
+    );
+    const facEv = allPreviewEvents.find(
+      (e) =>
+        e.kind === 'bumper_front' ||
+        e.kind === 'spike_hit' ||
+        e.kind === 'spike_explode' ||
+        e.kind === 'jumppad' ||
+        e.kind === 'spring_trap' ||
+        (e.kind === 'accel' && e.label === 'BOOST')
+    );
+
+    let triggerKind: TrajectoryTriggerKind = 'none';
+    let triggerLabel: string | null = null;
+    if (hitsEnemyHq) {
+      triggerKind = 'hq_crash';
+      triggerLabel = '本丸クラッシュ軌道!!';
+    } else if (comboEv) {
+      triggerKind = 'combo';
+      if (facEv) {
+        triggerLabel = '施設→連携コンボ軌道!!';
+      } else if (comboEv.kind === 'follow_tricker') {
+        triggerLabel = '対空連携コンボ軌道!';
+      } else if (comboEv.kind === 'follow_sniper') {
+        triggerLabel = 'スナイプ連携コンボ軌道!';
+      } else if (comboEv.kind === 'enemy_chain') {
+        triggerLabel = '敵チェイン激突軌道!';
+      } else {
+        triggerLabel = '味方追撃コンボ軌道!';
+      }
+    } else if (facEv) {
+      triggerKind = 'facility';
+      if (facEv.kind === 'bumper_front') {
+        triggerLabel = 'バンパー超反射軌道!';
+      } else if (facEv.kind === 'spike_hit' || facEv.kind === 'spike_explode') {
+        triggerLabel = 'トゲ罠ヒット軌道!';
+      } else if (facEv.kind === 'jumppad') {
+        triggerLabel = 'ジャンプ台打上軌道!';
+      } else if (facEv.kind === 'spring_trap') {
+        triggerLabel = 'バネ罠コンボ軌道!';
+      } else {
+        triggerLabel = '加速ブースト軌道!';
+      }
+    }
+
     const landingCell = worldToCell(simEnemy.x, simEnemy.z);
-    return { points, hitPoint, hitNormal, reflectPoints, hitsEnemyHq, landingCell };
+    return {
+      points,
+      hitPoint,
+      hitNormal,
+      reflectPoints,
+      hitsEnemyHq,
+      landingCell,
+      triggerKind,
+      triggerLabel,
+    };
   }
 }

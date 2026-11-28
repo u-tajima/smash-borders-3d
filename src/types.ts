@@ -41,7 +41,8 @@ export type SmashTimingGrade = 'PERFECT' | 'GREAT' | 'GOOD' | 'BAD';
 
 export interface TimingJudgement {
   grade: SmashTimingGrade;
-  speedMult: number;
+  decayMult: number; // < 1.0 reduces post-impact friction & drag (keeps combo flying!)
+  bounceBonus: number; // extra restitution retention on post-impact bounces
   damageMult: number;
   color: string;
 }
@@ -119,6 +120,9 @@ export interface UnitState {
   overwatchReady: boolean; // Fires once per opponent turn when enemy steps into watch zone!
   movedThisTurn: boolean;
   slamBounceBoost: boolean;
+  hasImpactedOnce: boolean; // Exact trajectory invariant until first impact; timing decay applies after!
+  postImpactDecayScale: number;
+  postImpactBounceBonus: number;
   wallHitCooldown: number;
   groundBounceCooldown: number;
   panelCooldowns: Record<string, number>;
@@ -194,12 +198,16 @@ export type SmashTarget =
   | { kind: 'unit'; unitId: string }
   | { kind: 'hq'; facilityId: string };
 
+export type TrajectoryTriggerKind = 'none' | 'facility' | 'combo' | 'hq_crash';
+
 export interface TrajectoryResult {
   points: Vec3[];
   hitPoint: Vec3 | null;
   hitNormal: Vec3 | null;
   reflectPoints: Vec3[];
   hitsEnemyHq: boolean;
+  triggerKind: TrajectoryTriggerKind;
+  triggerLabel: string | null;
   landingCell: GridCoord | null;
 }
 

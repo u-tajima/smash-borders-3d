@@ -13,6 +13,7 @@ import {
   generateRankedOpponent,
 } from './ai';
 import {
+  AIM_RANGE,
   cellToWorld,
   DEFAULT_HALF_MAPS,
   EDITABLE_FACILITY_LIST,
@@ -22,6 +23,7 @@ import {
   loadPlayerConfig,
   loadSavedHalfMaps,
   MAP_BUDGET_MAX,
+  PHYSICS,
   saveHalfMaps,
   savePlayerConfig,
   spanToWorldCenter,
@@ -72,6 +74,7 @@ import {
   ReachableCell,
   SmashTarget,
   StoryStageDef,
+  TrajectoryTriggerKind,
   UnitState,
   UnitType,
   VictoryReason,
@@ -152,14 +155,18 @@ class SmashBordersGame {
   private smashTarget: SmashTarget | null = null;
   private aimOffsetRatio = 0;
   private swipeStartRatio = 0;
+  private aimRangeRatio = AIM_RANGE.default;
+  private swipeStartRange = AIM_RANGE.default;
   private timingPhase = 0;
   private timingVal01 = 0.5;
   private smashFiredLock = false;
-  private aimHitsEnemyHq = false;
   private aimIsFlank = false;
+  private aimTriggerKind: TrajectoryTriggerKind = 'none';
+  private aimTriggerLabel: string | null = null;
 
   // State C: Fullscreen 3D Physics & Chain (from Smash OR Trap/Overwatch Interrupt!)
   private turnCtx: TurnPhysicsContext | null = null;
+  private physicsAccum = 0;
   private physicsEndsTurn = true;
   private physicsBannerLabel = 'チェイン中';
   private displayCombo = 0;
@@ -182,7 +189,9 @@ class SmashBordersGame {
 
   // Pointer State for 3D Smash Screen
   private activePointers = new Map<number, { x: number; y: number }>();
+  private dragPointerId: number | null = null;
   private pointerStartX = 0;
+  private pointerStartY = 0;
 
   constructor() {
     this.canvasWrap = document.getElementById('canvas-wrap')!;
@@ -440,6 +449,9 @@ class SmashBordersGame {
         slamBounceBoost: false,
         wallHitCooldown: 0,
         groundBounceCooldown: 0,
+        hasImpactedOnce: false,
+        postImpactDecayScale: 1.0,
+        postImpactBounceBonus: 0,
         panelCooldowns: {},
         facilityTriggerCounts: {},
         unitHitCooldowns: {},
@@ -464,6 +476,11 @@ class SmashBordersGame {
       u.flying = false;
       u.movedThisTurn = false;
       u.slamBounceBoost = false;
+      u.wallHitCooldown = 0;
+      u.groundBounceCooldown = 0;
+      u.hasImpactedOnce = false;
+      u.postImpactDecayScale = 1.0;
+      u.postImpactBounceBonus = 0;
       u.panelCooldowns = {};
       u.facilityTriggerCounts = {};
       u.unitHitCooldowns = {};
@@ -679,6 +696,7 @@ class SmashBordersGame {
 
     // Trap/Overwatch interrupt does NOT prematurely end the turn — player/CPU keeps remaining AP!
     this.physicsEndsTurn = false;
+    this.physicsAccum = 0;
     this.phase = 'physics';
     this.displayCombo = 0;
     this.scene3d.updateSmashAimVisuals(null);
@@ -779,7 +797,19 @@ class SmashBordersGame {
     this.selectedUnitId = cpuUnit.id;
     this.smashTarget = plan.attackTarget;
     this.physicsEndsTurn = true;
+    this.physicsAccum = 0;
     this.physicsBannerLabel = `${this.rivalLabel} アタック!`;
+    for (const u of this.units) {
+      u.panelCooldowns = {};
+      u.facilityTriggerCounts = {};
+      u.unitHitCooldowns = {};
+      u.wallHitCooldown = 0;
+      u.groundBounceCooldown = 0;
+      u.slamBounceBoost = false;
+      u.hasImpactedOnce = false;
+      u.postImpactDecayScale = 1.0;
+      u.postImpactBounceBonus = 0;
+    }
     this.turnCtx = {
       activePlayer: 2,
       attackerId: cpuUnit.id,
@@ -809,6 +839,7 @@ class SmashBordersGame {
           cpuUnit,
           targetEnemy,
           plan.aimYaw,
+          plan.aimRangeRatio,
           plan.timing,
           this.turnCtx,
           this.units,
@@ -835,11 +866,13 @@ class SmashBordersGame {
     this.smashTarget = target;
     this.phase = 'smash_aim';
     this.aimOffsetRatio = 0;
+    this.aimRangeRatio = AIM_RANGE.default;
     this.timingPhase = -Math.PI * 0.35;
     this.timingVal01 = 0.3;
     this.smashFiredLock = false;
-    this.aimHitsEnemyHq = false;
     this.aimIsFlank = false;
+    this.aimTriggerKind = 'none';
+    this.aimTriggerLabel = null;
 
     if (target.kind === 'unit') {
       const enemy = this.units.find((u) => u.id === target.unitId);
@@ -910,7 +943,8 @@ class SmashBordersGame {
       const hq = this.facilities.find((f) => f.id === st.facilityId);
       if (!hq) return;
       attacker.yaw = angles.baseYaw;
-      this.aimHitsEnemyHq = true;
+      this.aimTriggerKind = 'hq_crash';
+      this.aimTriggerLabel = null;
       this.scene3d.setTpsCameraTarget(
         attackerPos,
         { x: hq.x, y: 1.5, z: hq.z },
@@ -939,34 +973,59 @@ class SmashBordersGame {
       target,
       angles.aimYaw,
       this.units,
-      this.facilities
+      this.facilities,
+      this.aimRangeRatio
     );
 
-    const prevHqFlag = this.aimHitsEnemyHq;
-    this.aimHitsEnemyHq = traj.hitsEnemyHq;
-    if (prevHqFlag !== this.aimHitsEnemyHq && this.phase === 'smash_aim') {
+    const prevTriggerKind = this.aimTriggerKind;
+    const prevTriggerLabel = this.aimTriggerLabel;
+    this.aimTriggerKind = traj.triggerKind;
+    this.aimTriggerLabel = traj.triggerLabel;
+
+    if (
+      (prevTriggerKind !== this.aimTriggerKind ||
+        prevTriggerLabel !== this.aimTriggerLabel) &&
+      this.phase === 'smash_aim'
+    ) {
       const badge = this.uiRoot.querySelector('.phase-label');
       if (badge) {
-        badge.textContent = this.aimHitsEnemyHq
-          ? '本丸クラッシュ軌道!!'
-          : this.aimIsFlank
-          ? '裏取り FLANK +30%!'
-          : attacker.isRanged
-          ? '遠距離スナイプ調整'
-          : '左右スワイプで角度調整';
+        badge.textContent = this.computeSmashAimPhaseLabel(attacker);
+        badge.className = `phase-label ${this.computeSmashAimBadgeClass()}`;
       }
     }
 
     const enemyPos = { x: target.x, y: target.y, z: target.z };
-    this.scene3d.setTpsCameraTarget(attackerPos, enemyPos, angles.aimYaw);
+    this.scene3d.setTpsCameraTarget(
+      attackerPos,
+      enemyPos,
+      angles.aimYaw,
+      this.aimRangeRatio
+    );
     this.scene3d.updateSmashAimVisuals({
       attackerPos,
       enemyPos,
       baseYaw: angles.baseYaw,
       fanHalfAngle: angles.fanHalfAngle,
+      aimRangeRatio: this.aimRangeRatio,
       traj,
       directHqMode: false,
     });
+  }
+
+  private computeSmashAimPhaseLabel(attacker?: UnitState): string {
+    if (this.smashTarget?.kind === 'hq') return '本丸ダイレクト攻撃(装甲硬)';
+    if (this.aimTriggerLabel) return this.aimTriggerLabel;
+    if (this.aimIsFlank) return '裏取り FLANK +30%!';
+    if (attacker?.isRanged) return '遠距離スナイプ調整';
+    return 'ドラッグで角度・飛距離調整';
+  }
+
+  private computeSmashAimBadgeClass(): string {
+    if (this.phase !== 'smash_aim') return '';
+    if (this.aimTriggerKind === 'hq_crash') return 'trig-hq';
+    if (this.aimTriggerKind === 'combo') return 'trig-combo';
+    if (this.aimTriggerKind === 'facility') return 'trig-facility';
+    return '';
   }
 
   private firePlayerSmash(): void {
@@ -980,7 +1039,19 @@ class SmashBordersGame {
     const timing = evaluateTimingGauge(this.timingVal01);
 
     this.physicsEndsTurn = true;
+    this.physicsAccum = 0;
     this.physicsBannerLabel = 'チェイン中';
+    for (const u of this.units) {
+      u.panelCooldowns = {};
+      u.facilityTriggerCounts = {};
+      u.unitHitCooldowns = {};
+      u.wallHitCooldown = 0;
+      u.groundBounceCooldown = 0;
+      u.slamBounceBoost = false;
+      u.hasImpactedOnce = false;
+      u.postImpactDecayScale = 1.0;
+      u.postImpactBounceBonus = 0;
+    }
     this.turnCtx = {
       activePlayer: this.activePlayer,
       attackerId: attacker.id,
@@ -1006,6 +1077,7 @@ class SmashBordersGame {
         attacker,
         target,
         angles.aimYaw,
+        this.aimRangeRatio,
         timing,
         this.turnCtx,
         this.units,
@@ -1025,7 +1097,7 @@ class SmashBordersGame {
   }
 
   // ===========================================================================
-  // Canvas Swipe Input (State B Angle Adjustment)
+  // Canvas 2D Drag Input (State B: Left/Right Angle + Up/Down Forward/Backward Range)
   // ===========================================================================
   private bindCanvasPointers(): void {
     const el = this.canvasWrap;
@@ -1033,9 +1105,14 @@ class SmashBordersGame {
     el.addEventListener('pointerdown', (e: PointerEvent) => {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      this.pointerStartX = e.clientX;
-      if (this.phase === 'smash_aim') {
-        this.swipeStartRatio = this.aimOffsetRatio;
+      if (this.activePointers.size === 1) {
+        this.dragPointerId = e.pointerId;
+        this.pointerStartX = e.clientX;
+        this.pointerStartY = e.clientY;
+        if (this.phase === 'smash_aim') {
+          this.swipeStartRatio = this.aimOffsetRatio;
+          this.swipeStartRange = this.aimRangeRatio;
+        }
       }
     });
 
@@ -1044,16 +1121,41 @@ class SmashBordersGame {
       if (!prev) return;
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      if (this.phase === 'smash_aim' && this.activePointers.size === 1) {
+      if (
+        this.phase === 'smash_aim' &&
+        this.activePointers.size === 1 &&
+        e.pointerId === this.dragPointerId
+      ) {
         const totalDx = e.clientX - this.pointerStartX;
+        const totalDy = e.clientY - this.pointerStartY;
         const w = Math.max(260, window.innerWidth * 0.52);
-        this.aimOffsetRatio = clamp(this.swipeStartRatio - totalDx / (w * 0.5), -1, 1);
+        const h = Math.max(300, window.innerHeight * 0.44);
+        this.aimOffsetRatio = clamp(
+          this.swipeStartRatio - totalDx / (w * 0.5),
+          -1,
+          1
+        );
+        this.aimRangeRatio = clamp(
+          this.swipeStartRange - totalDy / h,
+          AIM_RANGE.min,
+          AIM_RANGE.max
+        );
         this.refreshSmashAimVisuals();
       }
     });
 
     const onUp = (e: PointerEvent) => {
       this.activePointers.delete(e.pointerId);
+      if (this.activePointers.size === 1) {
+        const [remId, remPos] = Array.from(this.activePointers.entries())[0];
+        this.dragPointerId = remId;
+        this.pointerStartX = remPos.x;
+        this.pointerStartY = remPos.y;
+        this.swipeStartRatio = this.aimOffsetRatio;
+        this.swipeStartRange = this.aimRangeRatio;
+      } else if (this.activePointers.size === 0) {
+        this.dragPointerId = null;
+      }
     };
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -1152,13 +1254,26 @@ class SmashBordersGame {
       return;
     }
 
-    const { events, allSettled } = this.physics.step(
-      dt,
-      this.units,
-      this.facilities,
-      this.turnCtx
-    );
-    this.handlePhysicsEvents(events);
+    // Deterministic fixed-timestep accumulator matching predictSmashTrajectory's PHYSICS.fixedDt!
+    this.physicsAccum += Math.min(dt, 0.05);
+    let allSettled = false;
+    let stepped = false;
+    while (this.physicsAccum >= PHYSICS.fixedDt) {
+      this.physicsAccum -= PHYSICS.fixedDt;
+      stepped = true;
+      const stepRes = this.physics.step(
+        PHYSICS.fixedDt,
+        this.units,
+        this.facilities,
+        this.turnCtx
+      );
+      allSettled = stepRes.allSettled;
+      this.handlePhysicsEvents(stepRes.events);
+      if (this.hitStopRemaining > 0 || this.checkVictoryState()) {
+        this.physicsAccum = 0;
+        break;
+      }
+    }
 
     const check = this.checkVictoryState();
     if (check) {
@@ -1176,7 +1291,7 @@ class SmashBordersGame {
     }
 
     // Ensure at least 0.72s of 3D impact showcase even on direct HQ hits or 1-hit KOs
-    if (allSettled && this.turnCtx.turnElapsed >= 0.72) {
+    if (stepped && allSettled && this.turnCtx.turnElapsed >= 0.72) {
       this.settleGlides = this.physics.settleFlyingUnitsToGrid(
         this.units,
         this.facilities,
@@ -2556,18 +2671,11 @@ class SmashBordersGame {
 
     const phaseLabel =
       this.phase === 'smash_aim'
-        ? this.smashTarget?.kind === 'hq'
-          ? '本丸ダイレクト攻撃(装甲硬)'
-          : this.aimHitsEnemyHq
-          ? '本丸クラッシュ軌道!!'
-          : this.aimIsFlank
-          ? '裏取り FLANK +30%!'
-          : attacker?.isRanged
-          ? '遠距離スナイプ調整'
-          : '左右スワイプで角度調整'
+        ? this.computeSmashAimPhaseLabel(attacker)
         : this.phase === 'physics'
         ? this.physicsBannerLabel
         : '決着';
+    const phaseBadgeClass = this.computeSmashAimBadgeClass();
 
     const topRightHtml =
       this.phase === 'smash_aim'
@@ -2579,7 +2687,7 @@ class SmashBordersGame {
         ? `
           ${
             this.smashTarget?.kind === 'unit'
-              ? `<div class="smash-bottom-hint">画面左右ドラッグで飛ばす向き調整</div>`
+              ? `<div class="smash-bottom-hint">ドラッグで左右(角度)・前後(飛距離)を調整</div>`
               : ''
           }
           <div class="smash-right-hud">
@@ -2657,7 +2765,7 @@ class SmashBordersGame {
       <div class="float-top-left">
         <div class="turn-badge">
           <span class="turn-pill p${p}">${this.isCpuMatch() && p === 2 ? this.rivalLabel : `P${p}`}</span>
-          <span class="phase-label">${phaseLabel}</span>
+          <span class="phase-label ${phaseBadgeClass}">${phaseLabel}</span>
         </div>
         <div class="combo-banner ${this.displayCombo >= 2 ? 'active' : ''}">
           <span class="combo-num">${this.displayCombo}</span>

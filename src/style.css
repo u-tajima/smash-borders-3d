@@ -1278,6 +1278,7 @@ input {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: calc(100vw - 160px);
   background: var(--float-bg);
   border: 1px solid var(--float-border);
   backdrop-filter: blur(8px);
@@ -1305,8 +1306,31 @@ input {
 }
 
 .phase-label {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color 0.14s ease, text-shadow 0.14s ease;
+}
+
+.phase-label.trig-hq {
+  color: #fde047;
+  font-weight: 900;
+  text-shadow: 0 0 10px rgba(253, 224, 71, 0.72);
+}
+
+.phase-label.trig-combo {
+  color: #f0abfc;
+  font-weight: 900;
+  text-shadow: 0 0 10px rgba(232, 121, 249, 0.75);
+}
+
+.phase-label.trig-facility {
+  color: #34d399;
+  font-weight: 900;
+  text-shadow: 0 0 10px rgba(0, 255, 163, 0.7);
 }
 
 .float-top-right {
@@ -1496,6 +1520,7 @@ input {
   position: absolute;
   left: 14px;
   bottom: calc(env(safe-area-inset-bottom, 0px) + 24px);
+  max-width: calc(100vw - 122px);
   pointer-events: none;
   font-size: 11px;
   font-weight: 800;
@@ -1517,11 +1542,17 @@ input {
   flex-direction: column;
   justify-content: space-between;
   align-items: flex-end;
-  padding: 4px 0;
+  padding: 2px 0;
   font-size: 10px;
   font-weight: 900;
   letter-spacing: 0.03em;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+}
+
+.gauge-labels span {
+  background: rgba(15, 23, 42, 0.72);
+  padding: 1px 5px;
+  border-radius: 5px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
 }
 
 .gl-perfect {

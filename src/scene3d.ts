@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  AIM_RANGE,
   cellToWorld,
   FACILITY_SPECS,
   FOLLOW_ZONES,
@@ -130,11 +131,16 @@ export class Scene3D {
   private aimGroup = new THREE.Group();
   private fanFillMesh!: THREE.Mesh;
   private fanBorderLine!: THREE.Line;
+  private fanRangeArcLine!: THREE.Line;
   private sniperSightLine!: THREE.Line;
   private mainDottedLine!: THREE.Line;
   private dotMeshes: THREE.Mesh[] = [];
   private reflectDottedLine!: THREE.Line;
   private hitBullseyeGroup = new THREE.Group();
+  private bullseyeOuterMat!: THREE.MeshBasicMaterial;
+  private bullseyeInnerMat!: THREE.MeshBasicMaterial;
+  private bullseyeTickMat!: THREE.MeshBasicMaterial;
+  private bullseyeBaseScale = 1.0;
 
   private vfxList: ActiveVfx[] = [];
   private elapsed = 0;
@@ -207,6 +213,14 @@ export class Scene3D {
         opacity: 0.92,
       })
     );
+    this.fanRangeArcLine = new THREE.Line(
+      new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({
+        color: 0xfef08a,
+        transparent: true,
+        opacity: 0.9,
+      })
+    );
 
     this.sniperSightLine = new THREE.Line(
       new THREE.BufferGeometry(),
@@ -227,7 +241,7 @@ export class Scene3D {
         dashSize: 0.28,
         gapSize: 0.24,
         transparent: true,
-        opacity: 0.9,
+        opacity: 0.94,
       })
     );
 
@@ -238,11 +252,11 @@ export class Scene3D {
         dashSize: 0.22,
         gapSize: 0.26,
         transparent: true,
-        opacity: 0.55,
+        opacity: 0.72,
       })
     );
 
-    const dotGeo = new THREE.SphereGeometry(0.12, 10, 8);
+    const dotGeo = new THREE.SphereGeometry(0.125, 10, 8);
     const dotMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
     for (let i = 0; i < 32; i++) {
       const dm = new THREE.Mesh(dotGeo, dotMat);
@@ -251,33 +265,39 @@ export class Scene3D {
       this.aimGroup.add(dm);
     }
 
-    const outerRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.52, 0.68, 32),
-      new THREE.MeshBasicMaterial({
-        color: 0xf97316,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.96,
-        depthTest: false,
-      })
-    );
-    const innerRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.18, 0.3, 24),
-      new THREE.MeshBasicMaterial({
-        color: 0xfef08a,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.98,
-        depthTest: false,
-      })
-    );
-    const tickMat = new THREE.MeshBasicMaterial({
+    this.bullseyeOuterMat = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.96,
+      depthTest: false,
+    });
+    this.bullseyeInnerMat = new THREE.MeshBasicMaterial({
+      color: 0xfef08a,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.98,
+      depthTest: false,
+    });
+    this.bullseyeTickMat = new THREE.MeshBasicMaterial({
       color: 0xfb923c,
       side: THREE.DoubleSide,
       depthTest: false,
     });
+
+    const outerRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.52, 0.68, 32),
+      this.bullseyeOuterMat
+    );
+    const innerRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.18, 0.3, 24),
+      this.bullseyeInnerMat
+    );
     for (let k = 0; k < 4; k++) {
-      const tick = new THREE.Mesh(new THREE.PlaneGeometry(0.12, 0.34), tickMat);
+      const tick = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.12, 0.34),
+        this.bullseyeTickMat
+      );
       const ang = (k * Math.PI) / 2 + Math.PI / 4;
       tick.position.set(Math.cos(ang) * 0.72, Math.sin(ang) * 0.72, 0);
       tick.rotation.z = ang;
@@ -290,6 +310,7 @@ export class Scene3D {
     this.aimGroup.add(
       this.fanFillMesh,
       this.fanBorderLine,
+      this.fanRangeArcLine,
       this.sniperSightLine,
       this.mainDottedLine,
       this.reflectDottedLine,
@@ -566,7 +587,8 @@ export class Scene3D {
   public setTpsCameraTarget(
     attackerPos: Vec3,
     targetPos: Vec3,
-    aimYaw: number
+    aimYaw: number,
+    aimRangeRatio: number = AIM_RANGE.default
   ): void {
     this.cameraMode = 'tps';
     const isPortrait = this.camera.aspect < 0.75;
@@ -595,38 +617,58 @@ export class Scene3D {
     fwdX /= fLen;
     fwdZ /= fLen;
 
-    if (horizDist > 4.2) {
-      // Sniper long-range scope TPS: frame target & its orange sector fan without hovering inside attacker!
-      const scopeBack = isPortrait ? 5.8 : 5.4;
-      let camX = targetPos.x - fwdX * scopeBack;
-      let camZ = targetPos.z - fwdZ * scopeBack;
-      let scopeHeight = targetPos.y + (isPortrait ? 4.4 : 4.0);
+    const rangeNorm = Math.max(
+      0,
+      Math.min(1, (aimRangeRatio - AIM_RANGE.min) / (AIM_RANGE.max - AIM_RANGE.min))
+    );
+    const lookAhead = 3.2 + rangeNorm * 3.4;
+    const extraHeight = rangeNorm * 0.85;
 
-      if (Math.hypot(camX - attackerPos.x, camZ - attackerPos.z) < 2.3) {
-        camX = attackerPos.x - fwdX * 5.2;
-        camZ = attackerPos.z - fwdZ * 5.2;
-        scopeHeight = Math.max(scopeHeight, attackerPos.y + 3.9);
-      }
+    const scopeBack = isPortrait ? 5.8 : 5.4;
+    if (horizDist > scopeBack + 2.6) {
+      // Far Sniper scope TPS: always safely in front of attacker regardless of drag yaw (zero camera snap!)
+      const camX = targetPos.x - fwdX * scopeBack;
+      const camZ = targetPos.z - fwdZ * scopeBack;
+      const scopeHeight = targetPos.y + (isPortrait ? 4.3 : 3.9) + extraHeight;
 
       this.tpsTargetPos.set(camX, scopeHeight, camZ);
       this.tpsTargetLook.set(
-        targetPos.x + fwdX * 4.6,
+        targetPos.x + fwdX * lookAhead,
         targetPos.y + 0.9,
-        targetPos.z + fwdZ * 4.6
+        targetPos.z + fwdZ * lookAhead
+      );
+    } else if (horizDist > 4.2) {
+      // Mid-range Sniper TPS: frame cleanly from behind attacker so dragging never snaps past attacker!
+      const midBack = isPortrait ? 4.8 : 4.4;
+      const midHeight =
+        Math.max(attackerPos.y, targetPos.y) +
+        (isPortrait ? 4.8 : 4.3) +
+        extraHeight;
+      this.tpsTargetPos.set(
+        attackerPos.x - fwdX * midBack,
+        midHeight,
+        attackerPos.z - fwdZ * midBack
+      );
+      this.tpsTargetLook.set(
+        targetPos.x + fwdX * lookAhead,
+        targetPos.y + 0.9,
+        targetPos.z + fwdZ * lookAhead
       );
     } else {
-      const backDist = isPortrait ? 6.8 : 6.2;
+      const backDist = (isPortrait ? 6.8 : 6.2) + rangeNorm * 0.6;
       const camHeight =
-        Math.max(attackerPos.y, targetPos.y) + (isPortrait ? 4.3 : 3.9);
+        Math.max(attackerPos.y, targetPos.y) +
+        (isPortrait ? 4.2 : 3.8) +
+        extraHeight;
       this.tpsTargetPos.set(
         attackerPos.x - fwdX * backDist,
         camHeight,
         attackerPos.z - fwdZ * backDist
       );
       this.tpsTargetLook.set(
-        targetPos.x + fwdX * 5.0,
+        targetPos.x + fwdX * (lookAhead + 0.4),
         targetPos.y + 0.95,
-        targetPos.z + fwdZ * 5.0
+        targetPos.z + fwdZ * (lookAhead + 0.4)
       );
     }
   }
@@ -1056,6 +1098,7 @@ export class Scene3D {
       enemyPos: Vec3;
       baseYaw: number;
       fanHalfAngle: number;
+      aimRangeRatio?: number;
       traj: TrajectoryResult | null;
       directHqMode?: boolean;
     } | null
@@ -1066,7 +1109,15 @@ export class Scene3D {
     }
 
     this.aimGroup.visible = true;
-    const { attackerPos, enemyPos, baseYaw, fanHalfAngle, traj, directHqMode } = opts;
+    const {
+      attackerPos,
+      enemyPos,
+      baseYaw,
+      fanHalfAngle,
+      aimRangeRatio = AIM_RANGE.default,
+      traj,
+      directHqMode,
+    } = opts;
 
     // Show Sniper Sight Line when aiming from afar (> 1.5 cells)
     if (
@@ -1088,9 +1139,15 @@ export class Scene3D {
     if (directHqMode) {
       this.fanFillMesh.visible = false;
       this.fanBorderLine.visible = false;
+      this.fanRangeArcLine.visible = false;
       this.mainDottedLine.visible = false;
       this.reflectDottedLine.visible = false;
       for (const dm of this.dotMeshes) dm.visible = false;
+      this.bullseyeOuterMat.color.setHex(0xf59e0b);
+      this.bullseyeInnerMat.color.setHex(0xfef9c3);
+      this.bullseyeTickMat.color.setHex(0xfde047);
+      this.bullseyeBaseScale = 1.1;
+      this.hitBullseyeGroup.scale.setScalar(this.bullseyeBaseScale);
       this.hitBullseyeGroup.visible = true;
       this.hitBullseyeGroup.position.set(enemyPos.x, 2.1, enemyPos.z);
       return;
@@ -1098,11 +1155,19 @@ export class Scene3D {
 
     this.fanFillMesh.visible = true;
     this.fanBorderLine.visible = true;
+    this.fanRangeArcLine.visible = true;
 
-    const fanRadius = GRID.cellSize * 4.2;
+    const fanRadius = GRID.cellSize * 5.0;
+    const rangeNorm = Math.max(
+      0.08,
+      Math.min(1, (aimRangeRatio - AIM_RANGE.min) / (AIM_RANGE.max - AIM_RANGE.min))
+    );
+    const curArcRadius = fanRadius * (0.18 + rangeNorm * 0.82);
+
     const segs = 32;
     const fanPositions: number[] = [];
     const borderPts: THREE.Vector3[] = [];
+    const arcPts: THREE.Vector3[] = [];
     const yFan = enemyPos.y + 0.08;
 
     borderPts.push(new THREE.Vector3(enemyPos.x, yFan + 0.01, enemyPos.z));
@@ -1112,6 +1177,10 @@ export class Scene3D {
       const px = enemyPos.x + Math.sin(a0) * fanRadius;
       const pz = enemyPos.z + Math.cos(a0) * fanRadius;
       borderPts.push(new THREE.Vector3(px, yFan + 0.01, pz));
+
+      const ax = enemyPos.x + Math.sin(a0) * curArcRadius;
+      const az = enemyPos.z + Math.cos(a0) * curArcRadius;
+      arcPts.push(new THREE.Vector3(ax, yFan + 0.025, az));
 
       if (i < segs) {
         const a1 = baseYaw - fanHalfAngle + ((i + 1) / segs) * (fanHalfAngle * 2);
@@ -1143,6 +1212,71 @@ export class Scene3D {
     this.fanBorderLine.geometry.dispose();
     this.fanBorderLine.geometry = new THREE.BufferGeometry().setFromPoints(borderPts);
 
+    this.fanRangeArcLine.geometry.dispose();
+    this.fanRangeArcLine.geometry = new THREE.BufferGeometry().setFromPoints(arcPts);
+
+    // Color-code trajectory when HQ crash, Ally/Enemy Combo, or Facility Effect triggers within preview!
+    const triggerKind = traj?.triggerKind ?? 'none';
+    const theme =
+      triggerKind === 'hq_crash'
+        ? {
+            main: 0xfde047,
+            reflect: 0xfef08a,
+            dot: 0xfde047,
+            bullOuter: 0xf59e0b,
+            bullInner: 0xfef9c3,
+            tick: 0xfde047,
+            arc: 0xfde047,
+            bullScale: 1.24,
+          }
+        : triggerKind === 'combo'
+        ? {
+            main: 0xe879f9,
+            reflect: 0xf5d0fe,
+            dot: 0xf0abfc,
+            bullOuter: 0xd946ef,
+            bullInner: 0xfae8ff,
+            tick: 0xe879f9,
+            arc: 0xe879f9,
+            bullScale: 1.2,
+          }
+        : triggerKind === 'facility'
+        ? {
+            main: 0x00ffa3,
+            reflect: 0x6ee7b7,
+            dot: 0x34d399,
+            bullOuter: 0x10b981,
+            bullInner: 0xd1fae5,
+            tick: 0x34d399,
+            arc: 0x34d399,
+            bullScale: 1.18,
+          }
+        : {
+            main: 0x38bdf8,
+            reflect: 0x93c5fd,
+            dot: 0x38bdf8,
+            bullOuter: 0xf97316,
+            bullInner: 0xfef08a,
+            tick: 0xfb923c,
+            arc: 0xfef08a,
+            bullScale: 1.0,
+          };
+
+    (this.mainDottedLine.material as THREE.LineDashedMaterial).color.setHex(
+      theme.main
+    );
+    (this.reflectDottedLine.material as THREE.LineDashedMaterial).color.setHex(
+      theme.reflect
+    );
+    (this.fanRangeArcLine.material as THREE.LineBasicMaterial).color.setHex(
+      theme.arc
+    );
+    this.bullseyeOuterMat.color.setHex(theme.bullOuter);
+    this.bullseyeInnerMat.color.setHex(theme.bullInner);
+    this.bullseyeTickMat.color.setHex(theme.tick);
+    this.bullseyeBaseScale = theme.bullScale;
+    this.hitBullseyeGroup.scale.setScalar(this.bullseyeBaseScale);
+
     if (traj && traj.points.length >= 2) {
       const combinedDots: Vec3[] = [...traj.points, ...traj.reflectPoints.slice(1)];
       this.mainDottedLine.visible = true;
@@ -1151,6 +1285,12 @@ export class Scene3D {
         traj.points.map((p) => new THREE.Vector3(p.x, p.y, p.z))
       );
       this.mainDottedLine.computeLineDistances();
+
+      if (this.dotMeshes.length > 0) {
+        (this.dotMeshes[0].material as THREE.MeshBasicMaterial).color.setHex(
+          theme.dot
+        );
+      }
 
       const stepStride = Math.max(
         1,
@@ -1166,9 +1306,6 @@ export class Scene3D {
         const dm = this.dotMeshes[dotIdx++];
         dm.visible = true;
         dm.position.set(pt.x, pt.y, pt.z);
-        (dm.material as THREE.MeshBasicMaterial).color.setHex(
-          traj.hitsEnemyHq ? 0xfde047 : 0x38bdf8
-        );
       }
       for (; dotIdx < this.dotMeshes.length; dotIdx++) {
         this.dotMeshes[dotIdx].visible = false;
@@ -1564,7 +1701,7 @@ export class Scene3D {
 
     if (this.hitBullseyeGroup.visible) {
       this.hitBullseyeGroup.quaternion.copy(this.camera.quaternion);
-      const s = 1 + Math.sin(this.elapsed * 7) * 0.08;
+      const s = this.bullseyeBaseScale * (1 + Math.sin(this.elapsed * 7) * 0.08);
       this.hitBullseyeGroup.scale.setScalar(s);
     }
 

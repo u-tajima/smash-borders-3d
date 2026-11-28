@@ -1,4 +1,5 @@
 import {
+  AIM_RANGE,
   cellToWorld,
   DEFAULT_HALF_MAPS,
   EDITABLE_FACILITY_LIST,
@@ -42,6 +43,7 @@ export interface CpuTurnPlan {
   facingYaw: number;
   attackTarget: SmashTarget | null;
   aimYaw: number;
+  aimRangeRatio: number;
   timing: TimingJudgement;
 }
 
@@ -181,21 +183,36 @@ export function chooseCpuAction(
               facingYaw: yawToHq,
               attackTarget: { kind: 'hq', facilityId: hq.id },
               aimYaw: yawToHq,
+              aimRangeRatio: AIM_RANGE.default,
               timing: pickCpuTiming(difficulty),
             };
           }
         }
 
-        // Option 2: Attack visible enemy unit (prizes Flank +30%, Core Crash, & Trap combos!)
+        // Option 2: Attack visible enemy unit (prizes Flank +30%, Core Crash, Combos & Facility traps!)
         for (const enemy of targets.units) {
           const baseYaw = Math.atan2(enemy.x - moveWorld.x, enemy.z - moveWorld.z);
           const fanHalf = UNIT_SPECS[u.type].smashFanHalfAngle;
-          const sampleSteps = difficulty >= 3 ? 5 : 3;
           const flanked = isFlankAttack(moveWorld.x, moveWorld.z, enemy);
 
-          for (let si = 0; si < sampleSteps; si++) {
-            const ratio = (si / (sampleSteps - 1)) * 2 - 1;
-            const candYaw = baseYaw + ratio * fanHalf * 0.88;
+          // Compact curated (angleRatio, rangeRatio) probes: max 5 calls per target (zero mobile frame stutter!)
+          const probes: [number, number][] =
+            difficulty >= 3
+              ? [
+                  [-0.78, AIM_RANGE.default],
+                  [0, 0.52],
+                  [0, AIM_RANGE.default],
+                  [0, 1.2],
+                  [0.78, AIM_RANGE.default],
+                ]
+              : [
+                  [-0.72, AIM_RANGE.default],
+                  [0, AIM_RANGE.default],
+                  [0.72, AIM_RANGE.default],
+                ];
+
+          for (const [ratio, candRange] of probes) {
+            const candYaw = baseYaw + ratio * fanHalf;
             const traj = physics.predictSmashTrajectory(
               u,
               rc.col,
@@ -204,18 +221,21 @@ export function chooseCpuAction(
               enemy,
               candYaw,
               units,
-              simFacs
+              simFacs,
+              candRange
             );
 
             let score = 175 + newlyScoutedCount * 16 - pathDangerPenalty;
             if (flanked) score += 48; // Loves flanking!
             if (traj.hitsEnemyHq) score += 310; // Huge reward for CORE CRASH!!
+            if (traj.triggerKind === 'combo') score += 115; // Loves ally link & enemy chain combos!
+            if (traj.triggerKind === 'facility') score += 75; // Loves bumper/spike/jump/boost traps!
             if (enemy.hp <= UNIT_SPECS[u.type].smashDamage * (flanked ? 1.5 : 1.25)) {
               score += 190;
             }
             if (u.isRanged && rc.elevation > 1.0) score += 35;
             if (!enemy.isAnchor) score += 20;
-            if (traj.reflectPoints.length > 2) score += 30;
+            if (traj.reflectPoints.length > 2) score += 24;
             score += (Math.random() - 0.5) * (6 - difficulty) * 9;
 
             if (score > bestScore) {
@@ -229,6 +249,7 @@ export function chooseCpuAction(
                 facingYaw: baseYaw,
                 attackTarget: { kind: 'unit', unitId: enemy.id },
                 aimYaw: candYaw,
+                aimRangeRatio: candRange,
                 timing: pickCpuTiming(difficulty),
               };
             }
@@ -284,6 +305,7 @@ export function chooseCpuAction(
           facingYaw: smartWatchYaw,
           attackTarget: null,
           aimYaw: smartWatchYaw,
+          aimRangeRatio: AIM_RANGE.default,
           timing: pickCpuTiming(difficulty),
         };
       }
