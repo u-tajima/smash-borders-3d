@@ -5,19 +5,23 @@ import {
   loadSaveData,
 } from './achievements';
 import {
-  ARENA,
+  cellToWorld,
   FACILITY_SPECS,
   FACILITY_TYPE_LIST,
+  GRID,
+  isValidCell,
   TEAM_COLORS,
   UNIT_SPECS,
   UNIT_TYPE_LIST,
 } from './constants';
 import { getFacilitySvg, getUnitSvg, ICONS } from './icons';
 import {
+  computeReachableCells,
+  getAdjacentEnemies,
   getComboMultiplier,
+  normalizeAngleDiff,
   PhysicsWorld,
   TurnPhysicsContext,
-  worldToLocalXZ,
 } from './physics';
 import { Scene3D } from './scene3d';
 import {
@@ -25,6 +29,7 @@ import {
   FacilityState,
   FacilityType,
   GamePhase,
+  GridCoord,
   MatchStats,
   PhysicsEvent,
   PlayerId,
@@ -36,7 +41,7 @@ function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
 
-class SmashGameApp {
+class SmashBordersGame {
   private scene3d: Scene3D;
   private physics = new PhysicsWorld();
 
@@ -45,31 +50,35 @@ class SmashGameApp {
   private uiRoot: HTMLElement;
   private hpTagEls = new Map<string, { root: HTMLElement; fill: HTMLElement }>();
 
-  // Game State
   private phase: GamePhase = 'team_select';
   private activePlayer: PlayerId = 1;
   private winner: PlayerId | null = null;
 
-  // Team Select State
   private teamDrafts: Record<PlayerId, UnitType[]> = {
     1: ['power', 'sniper', 'tricker'],
     2: ['power', 'sniper', 'tricker'],
   };
   private focusedRosterType: UnitType = 'power';
 
-  // Entities
   private units: UnitState[] = [];
   private facilities: FacilityState[] = [];
   private nextEntitySeq = 1;
 
-  // Placement & Smash Selection
+  // Selection & Grid Action State
   private selectedUnitId: string | null = null;
+  private reachableCells: GridCoord[] = [];
+  private destCol = 0;
+  private destRow = 0;
+  private destYaw = 0;
+  private adjacentEnemies: UnitState[] = [];
+  private targetedEnemyId: string | null = null;
+  private aimOffsetRatio = 0; // -1.0 .. +1.0 inside [-smashFanHalfAngle .. +smashFanHalfAngle]
 
-  // Build State
+  // Build State (1x1 grid cell)
   private hand: FacilityType[] = [];
   private selectedHandIdx = 0;
-  private ghostX = 0;
-  private ghostZ = 0;
+  private ghostCol = 3;
+  private ghostRow = 3;
   private ghostYaw = Math.PI;
 
   // Physics Turn State
@@ -77,8 +86,16 @@ class SmashGameApp {
   private displayCombo = 0;
   private hitStopRemaining = 0;
   private postKoDelay = -1;
+  private settleGlides: {
+    unit: UnitState;
+    fromX: number;
+    fromZ: number;
+    toX: number;
+    toZ: number;
+  }[] = [];
+  private settleTimer = -1;
 
-  // Match Stats & UI Modals
+  // Match Stats & Modals
   private matchStats: MatchStats = this.freshMatchStats();
   private showAchievementsModal = false;
   private toasts: AchievementDef[] = [];
@@ -86,15 +103,8 @@ class SmashGameApp {
   // Pointer / Touch State
   private activePointers = new Map<number, { x: number; y: number }>();
   private lastPinchDist = 0;
-  private dragMode:
-    | 'none'
-    | 'orbit'
-    | 'place_unit'
-    | 'move_ghost'
-    | 'pull_smash' = 'none';
-  private pointerDownPos = { x: 0, y: 0 };
+  private dragMode: 'none' | 'orbit' | 'aim_fan' = 'none';
   private pointerMovedDist = 0;
-  private pullStartYaw = 0;
 
   constructor() {
     this.canvasWrap = document.getElementById('canvas-wrap')!;
@@ -134,9 +144,14 @@ class SmashGameApp {
     this.units = [];
     this.facilities = [];
     this.selectedUnitId = null;
+    this.targetedEnemyId = null;
+    this.reachableCells = [];
+    this.adjacentEnemies = [];
     this.displayCombo = 0;
     this.hitStopRemaining = 0;
     this.postKoDelay = -1;
+    this.settleGlides = [];
+    this.settleTimer = -1;
     this.turnCtx = null;
     this.matchStats = this.freshMatchStats();
     this.teamDrafts = {
@@ -145,46 +160,55 @@ class SmashGameApp {
     };
 
     this.clearUnitHpTags();
-    this.scene3d.setPlacementZoneVisible(null);
     this.scene3d.setBuildGhost(null, 0, 0, 0, true);
-    this.scene3d.updateTrajectory(null);
+    this.scene3d.updateSmashAimVisuals(null);
+    this.syncGridOverlays();
     this.scene3d.cameraLocked = false;
     this.scene3d.resetCameraForPlayer(1, true);
     this.renderUI();
   }
 
   private spawnPlayerSquad(player: PlayerId, types: UnitType[]): void {
-    const zBase = player === 1 ? 6.8 : -6.8;
+    const row = player === 1 ? 6 : 1;
     const defaultYaw = player === 1 ? Math.PI : 0;
-    const xs = [-4.2, 0, 4.2];
+    const startCols = [1, 3, 6];
 
     for (let i = 0; i < 3; i++) {
       const t = types[i];
       const spec = UNIT_SPECS[t];
+      const col = startCols[i];
+      const pos = cellToWorld(col, row);
       const u: UnitState = {
         id: `u_p${player}_${this.nextEntitySeq++}`,
         owner: player,
         type: t,
         hp: spec.maxHp,
         maxHp: spec.maxHp,
+        moveRange: spec.moveRange,
         radius: spec.radius,
         height: spec.height,
         mass: spec.mass,
-        x: xs[i],
+        col,
+        row,
+        x: pos.x,
         y: 0,
-        z: zBase,
+        z: pos.z,
         vx: 0,
         vy: 0,
         vz: 0,
         yaw: defaultYaw,
         alive: true,
-        knocked: false,
+        flying: false,
         followUpUsed: false,
         slamBounceBoost: false,
         wallHitCooldown: 0,
         groundBounceCooldown: 0,
         panelCooldowns: {},
-        lastHitByStrikerTime: -10,
+        facilityTriggerCounts: {},
+        unitHitCooldowns: {},
+        lungeTimer: 0,
+        lungeDirX: 0,
+        lungeDirZ: 1,
       };
       this.units.push(u);
     }
@@ -196,7 +220,11 @@ class SmashGameApp {
     this.spawnPlayerSquad(player, this.teamDrafts[player]);
     const myUnits = this.units.filter((u) => u.owner === player && u.alive);
     this.selectedUnitId = myUnits[0]?.id ?? null;
-    this.scene3d.setPlacementZoneVisible(player);
+    this.targetedEnemyId = null;
+    this.reachableCells = [];
+    this.adjacentEnemies = [];
+    this.scene3d.updateSmashAimVisuals(null);
+    this.syncGridOverlays();
     this.scene3d.resetCameraForPlayer(player);
     this.renderUI();
   }
@@ -205,20 +233,29 @@ class SmashGameApp {
     this.phase = 'build';
     this.activePlayer = player;
     this.displayCombo = 0;
-    this.scene3d.setPlacementZoneVisible(null);
-    this.scene3d.updateTrajectory(null);
+    this.selectedUnitId = null;
+    this.targetedEnemyId = null;
+    this.reachableCells = [];
+    this.adjacentEnemies = [];
+
+    this.scene3d.updateSmashAimVisuals(null);
     this.scene3d.resetCameraForPlayer(player);
 
-    // Reset per-turn states on all units
     for (const u of this.units) {
-      u.knocked = false;
+      u.flying = false;
       u.followUpUsed = false;
       u.slamBounceBoost = false;
       u.panelCooldowns = {};
-      u.lastHitByStrikerTime = -10;
+      u.facilityTriggerCounts = {};
+      u.unitHitCooldowns = {};
+      if (u.alive) {
+        const p = cellToWorld(u.col, u.row);
+        u.x = p.x;
+        u.y = 0;
+        u.z = p.z;
+      }
     }
 
-    // Draw 3 random facility cards (guarantee at least 2 distinct types)
     this.hand = [
       this.randomFacility(),
       this.randomFacility(),
@@ -231,35 +268,175 @@ class SmashGameApp {
     this.selectedHandIdx = 0;
     this.ghostYaw = player === 1 ? Math.PI : 0;
 
-    // Pick a clean initial ghost position near center
-    const freeSpot = this.findNearestValidFacilitySpot(
-      this.hand[0],
-      0,
-      player === 1 ? 1.5 : -1.5,
-      this.ghostYaw
-    );
-    this.ghostX = freeSpot.x;
-    this.ghostZ = freeSpot.z;
-    this.selectedUnitId = null;
+    const spot = this.findNearestValidBuildCell(player === 1 ? 4 : 3, 4);
+    this.ghostCol = spot.col;
+    this.ghostRow = spot.row;
+
     this.syncBuildGhost();
+    this.syncGridOverlays();
     this.renderUI();
   }
 
-  private enterSmashPhase(): void {
-    this.phase = 'smash';
+  private enterActionPhase(): void {
+    this.phase = 'action';
     this.scene3d.setBuildGhost(null, 0, 0, 0, true);
     const livingAllies = this.units.filter(
       (u) => u.owner === this.activePlayer && u.alive
     );
-    this.selectedUnitId = livingAllies[0]?.id ?? null;
+    const first = livingAllies[0] ?? null;
+    if (first) {
+      this.selectActionUnit(first.id);
+    } else {
+      this.renderUI();
+    }
+  }
+
+  private selectActionUnit(unitId: string): void {
+    const unit = this.units.find((u) => u.id === unitId && u.alive);
+    if (!unit) return;
+    this.selectedUnitId = unit.id;
+    this.reachableCells = computeReachableCells(
+      unit,
+      this.units,
+      this.facilities
+    );
+    this.setActionDestination(unit.col, unit.row, unit.yaw);
+  }
+
+  private setActionDestination(col: number, row: number, preferredYaw?: number): void {
+    const unit = this.units.find((u) => u.id === this.selectedUnitId && u.alive);
+    if (!unit) return;
+
+    this.destCol = col;
+    this.destRow = row;
+    if (preferredYaw !== undefined) {
+      this.destYaw = preferredYaw;
+    }
+
+    this.adjacentEnemies = getAdjacentEnemies(
+      col,
+      row,
+      this.activePlayer,
+      this.units
+    );
+
+    if (this.adjacentEnemies.length > 0) {
+      const keepPrev = this.adjacentEnemies.find(
+        (e) => e.id === this.targetedEnemyId
+      );
+      const target = keepPrev ?? this.adjacentEnemies[0];
+      this.setTargetEnemy(target.id);
+    } else {
+      this.targetedEnemyId = null;
+      this.aimOffsetRatio = 0;
+      this.scene3d.updateSmashAimVisuals(null);
+      this.syncGridOverlays();
+      this.renderUI();
+    }
+  }
+
+  private setTargetEnemy(enemyId: string): void {
+    const attacker = this.units.find(
+      (u) => u.id === this.selectedUnitId && u.alive
+    );
+    const enemy = this.adjacentEnemies.find((e) => e.id === enemyId);
+    if (!attacker || !enemy) return;
+
+    this.targetedEnemyId = enemy.id;
+    this.aimOffsetRatio = 0;
+
+    const destPos = cellToWorld(this.destCol, this.destRow);
+    this.destYaw = Math.atan2(enemy.x - destPos.x, enemy.z - destPos.z);
+
+    this.refreshSmashAimVisuals();
+    this.syncGridOverlays();
     this.renderUI();
   }
 
-  private launchSmash(striker: UnitState, vx: number, vz: number): void {
-    striker.vx = vx;
-    striker.vz = vz;
-    striker.vy = 0;
-    striker.yaw = Math.atan2(vx, vz);
+  private getScreenRightYawSign(baseYaw: number): number {
+    const camPos = this.scene3d.camera.position;
+    const camTheta = Math.atan2(camPos.x, camPos.z);
+    // Ensures positive aimOffsetRatio (+right on slider) ALWAYS sweeps the dotted line RIGHT on screen!
+    return Math.cos(baseYaw - camTheta) >= 0 ? 1 : -1;
+  }
+
+  private computeSmashAimAngles(): {
+    baseYaw: number;
+    fanHalfAngle: number;
+    aimYaw: number;
+  } | null {
+    const attacker = this.units.find(
+      (u) => u.id === this.selectedUnitId && u.alive
+    );
+    const enemy = this.units.find(
+      (u) => u.id === this.targetedEnemyId && u.alive
+    );
+    if (!attacker || !enemy) return null;
+
+    const destPos = cellToWorld(this.destCol, this.destRow);
+    const baseYaw = Math.atan2(enemy.x - destPos.x, enemy.z - destPos.z);
+    const fanHalfAngle = UNIT_SPECS[attacker.type].smashFanHalfAngle;
+    const sign = this.getScreenRightYawSign(baseYaw);
+    const aimYaw =
+      baseYaw + sign * clamp(this.aimOffsetRatio, -1, 1) * fanHalfAngle;
+
+    return { baseYaw, fanHalfAngle, aimYaw };
+  }
+
+  private refreshSmashAimVisuals(): void {
+    if (this.phase !== 'action' || !this.selectedUnitId || !this.targetedEnemyId) {
+      this.scene3d.updateSmashAimVisuals(null);
+      return;
+    }
+
+    const attacker = this.units.find(
+      (u) => u.id === this.selectedUnitId && u.alive
+    );
+    const enemy = this.units.find(
+      (u) => u.id === this.targetedEnemyId && u.alive
+    );
+    const angles = this.computeSmashAimAngles();
+    if (!attacker || !enemy || !angles) {
+      this.scene3d.updateSmashAimVisuals(null);
+      return;
+    }
+
+    const traj = this.physics.predictSmashTrajectory(
+      attacker,
+      this.destCol,
+      this.destRow,
+      enemy,
+      angles.aimYaw,
+      this.units,
+      this.facilities
+    );
+
+    this.scene3d.updateSmashAimVisuals({
+      enemyPos: { x: enemy.x, y: 0, z: enemy.z },
+      baseYaw: angles.baseYaw,
+      fanHalfAngle: angles.fanHalfAngle,
+      traj,
+    });
+  }
+
+  private executeSmash(): void {
+    if (this.phase !== 'action') return;
+    const attacker = this.units.find(
+      (u) => u.id === this.selectedUnitId && u.alive
+    );
+    const enemy = this.units.find(
+      (u) => u.id === this.targetedEnemyId && u.alive
+    );
+    const angles = this.computeSmashAimAngles();
+    if (!attacker || !enemy || !angles) return;
+
+    // Commit attacker's move to destination grid cell center
+    attacker.col = this.destCol;
+    attacker.row = this.destRow;
+    const pos = cellToWorld(attacker.col, attacker.row);
+    attacker.x = pos.x;
+    attacker.y = 0;
+    attacker.z = pos.z;
 
     this.phase = 'physics';
     this.displayCombo = 0;
@@ -269,15 +446,72 @@ class SmashGameApp {
 
     this.turnCtx = {
       activePlayer: this.activePlayer,
-      strikerId: striker.id,
+      attackerId: attacker.id,
       combo: 0,
       turnElapsed: 0,
       followUpsThisTurn: 0,
     };
 
+    this.reachableCells = [];
+    this.adjacentEnemies = [];
+    this.targetedEnemyId = null;
     this.scene3d.cameraLocked = false;
-    this.scene3d.updateTrajectory(null);
+    this.scene3d.updateSmashAimVisuals(null);
+    this.syncGridOverlays();
+
+    const initEvents = this.physics.initiateSmash(
+      attacker,
+      enemy,
+      angles.aimYaw,
+      this.turnCtx
+    );
+    this.handlePhysicsEvents(initEvents);
     this.renderUI();
+  }
+
+  private executeMoveWait(): void {
+    if (this.phase !== 'action') return;
+    const attacker = this.units.find(
+      (u) => u.id === this.selectedUnitId && u.alive
+    );
+    if (!attacker) return;
+
+    attacker.col = this.destCol;
+    attacker.row = this.destRow;
+    const pos = cellToWorld(attacker.col, attacker.row);
+    attacker.x = pos.x;
+    attacker.y = 0;
+    attacker.z = pos.z;
+    attacker.yaw = this.destYaw;
+
+    this.matchStats.turnsPlayed += 1;
+    const nextPlayer: PlayerId = this.activePlayer === 1 ? 2 : 1;
+    this.enterBuildPhase(nextPlayer);
+  }
+
+  private syncGridOverlays(): void {
+    this.scene3d.updateGridHighlights(
+      {
+        placementPlayer: this.phase === 'placement' ? this.activePlayer : null,
+        reachableCells: this.phase === 'action' ? this.reachableCells : [],
+        destCell:
+          this.phase === 'action' && this.selectedUnitId
+            ? { col: this.destCol, row: this.destRow }
+            : null,
+        adjacentEnemyCells:
+          this.phase === 'action'
+            ? this.adjacentEnemies.map((e) => ({ col: e.col, row: e.row }))
+            : [],
+        targetedEnemyCell:
+          this.phase === 'action' && this.targetedEnemyId
+            ? (() => {
+                const t = this.units.find((u) => u.id === this.targetedEnemyId);
+                return t ? { col: t.col, row: t.row } : null;
+              })()
+            : null,
+      },
+      this.activePlayer
+    );
   }
 
   private randomFacility(): FacilityType {
@@ -286,135 +520,34 @@ class SmashGameApp {
     ];
   }
 
-  private getFacilityRotatedExtents(
-    type: FacilityType,
-    yaw: number
-  ): { extX: number; extZ: number } {
-    const spec = FACILITY_SPECS[type];
-    const hw = spec.width * 0.5;
-    const hd = spec.depth * 0.5;
-    const c = Math.abs(Math.cos(yaw));
-    const s = Math.abs(Math.sin(yaw));
-    return {
-      extX: c * hw + s * hd,
-      extZ: s * hw + c * hd,
-    };
-  }
-
-  private obb2DOverlap(
-    ax: number,
-    az: number,
-    ahw: number,
-    ahd: number,
-    ayaw: number,
-    bx: number,
-    bz: number,
-    bhw: number,
-    bhd: number,
-    byaw: number
-  ): boolean {
-    const axes = [
-      { x: Math.cos(ayaw), z: -Math.sin(ayaw) },
-      { x: Math.sin(ayaw), z: Math.cos(ayaw) },
-      { x: Math.cos(byaw), z: -Math.sin(byaw) },
-      { x: Math.sin(byaw), z: Math.cos(byaw) },
-    ];
-    const dx = bx - ax;
-    const dz = bz - az;
-
-    const aAxis0 = axes[0];
-    const aAxis1 = axes[1];
-    const bAxis0 = axes[2];
-    const bAxis1 = axes[3];
-
-    for (const axis of axes) {
-      const distProj = Math.abs(dx * axis.x + dz * axis.z);
-      const rA =
-        ahw * Math.abs(aAxis0.x * axis.x + aAxis0.z * axis.z) +
-        ahd * Math.abs(aAxis1.x * axis.x + aAxis1.z * axis.z);
-      const rB =
-        bhw * Math.abs(bAxis0.x * axis.x + bAxis0.z * axis.z) +
-        bhd * Math.abs(bAxis1.x * axis.x + bAxis1.z * axis.z);
-      if (distProj > rA + rB) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  private isValidFacilityPlacement(
-    type: FacilityType,
-    x: number,
-    z: number,
-    yaw: number
-  ): boolean {
-    const spec = FACILITY_SPECS[type];
-    const { extX, extZ } = this.getFacilityRotatedExtents(type, yaw);
-    if (
-      Math.abs(x) > ARENA.halfWidth - extX - 0.35 ||
-      Math.abs(z) > ARENA.halfDepth - extZ - 0.35
-    ) {
-      return false;
-    }
-
-    const hw = spec.width * 0.5;
-    const hd = spec.depth * 0.5;
-    const unitMargin = 0.3;
-
+  private isCellEmptyForBuild(col: number, row: number): boolean {
+    if (!isValidCell(col, row)) return false;
     for (const u of this.units) {
-      if (!u.alive) continue;
-      const { lx, lz } = worldToLocalXZ(u.x - x, u.z - z, yaw);
-      const cx = clamp(lx, -hw, hw);
-      const cz = clamp(lz, -hd, hd);
-      const dist = Math.hypot(lx - cx, lz - cz);
-      if (dist < u.radius + unitMargin) {
-        return false;
-      }
+      if (u.alive && u.col === col && u.row === row) return false;
     }
-
-    const facMargin = 0.22;
     for (const f of this.facilities) {
-      if (f.durability <= 0) continue;
-      if (
-        this.obb2DOverlap(
-          x,
-          z,
-          hw + facMargin,
-          hd + facMargin,
-          yaw,
-          f.x,
-          f.z,
-          f.width * 0.5,
-          f.depth * 0.5,
-          f.yaw
-        )
-      ) {
-        return false;
-      }
+      if (f.durability > 0 && f.col === col && f.row === row) return false;
     }
     return true;
   }
 
-  private findNearestValidFacilitySpot(
-    type: FacilityType,
-    prefX: number,
-    prefZ: number,
-    yaw: number
-  ): { x: number; z: number } {
-    if (this.isValidFacilityPlacement(type, prefX, prefZ, yaw)) {
-      return { x: prefX, z: prefZ };
+  private findNearestValidBuildCell(prefRow: number, prefCol: number): GridCoord {
+    if (this.isCellEmptyForBuild(prefCol, prefRow)) {
+      return { col: prefCol, row: prefRow };
     }
-    for (let r = 1.2; r <= 9.0; r += 1.2) {
-      for (let a = 0; a < 12; a++) {
-        const ang = (a / 12) * Math.PI * 2;
-        const tx = prefX + Math.cos(ang) * r;
-        const tz = prefZ + Math.sin(ang) * r;
-        if (this.isValidFacilityPlacement(type, tx, tz, yaw)) {
-          return { x: tx, z: tz };
+    let best: GridCoord = { col: prefCol, row: prefRow };
+    let bestD = Infinity;
+    for (let r = 0; r < GRID.rows; r++) {
+      for (let c = 0; c < GRID.cols; c++) {
+        if (!this.isCellEmptyForBuild(c, r)) continue;
+        const d = Math.hypot(c - prefCol, r - prefRow);
+        if (d < bestD) {
+          bestD = d;
+          best = { col: c, row: r };
         }
       }
     }
-    return { x: prefX, z: prefZ };
+    return best;
   }
 
   private syncBuildGhost(): void {
@@ -423,63 +556,42 @@ class SmashGameApp {
       return;
     }
     const type = this.hand[this.selectedHandIdx];
-    const { extX, extZ } = this.getFacilityRotatedExtents(type, this.ghostYaw);
-    const mx = extX + 0.36;
-    const mz = extZ + 0.36;
-    this.ghostX = clamp(this.ghostX, -(ARENA.halfWidth - mx), ARENA.halfWidth - mx);
-    this.ghostZ = clamp(this.ghostZ, -(ARENA.halfDepth - mz), ARENA.halfDepth - mz);
-    const valid = this.isValidFacilityPlacement(
+    const valid = this.isCellEmptyForBuild(this.ghostCol, this.ghostRow);
+    this.scene3d.setBuildGhost(
       type,
-      this.ghostX,
-      this.ghostZ,
-      this.ghostYaw
+      this.ghostCol,
+      this.ghostRow,
+      this.ghostYaw,
+      valid
     );
-    this.scene3d.setBuildGhost(type, this.ghostX, this.ghostZ, this.ghostYaw, valid);
   }
 
   private confirmBuild(): void {
     if (this.phase !== 'build') return;
+    if (!this.isCellEmptyForBuild(this.ghostCol, this.ghostRow)) return;
+
     const type = this.hand[this.selectedHandIdx];
-    if (
-      !this.isValidFacilityPlacement(type, this.ghostX, this.ghostZ, this.ghostYaw)
-    ) {
-      return;
-    }
     const spec = FACILITY_SPECS[type];
     const maxDur = type === 'spike' ? 2 : 999;
+    const pos = cellToWorld(this.ghostCol, this.ghostRow);
+
     const fac: FacilityState = {
       id: `fac_${this.nextEntitySeq++}`,
       owner: this.activePlayer,
       type,
-      x: this.ghostX,
-      z: this.ghostZ,
+      col: this.ghostCol,
+      row: this.ghostRow,
+      x: pos.x,
+      z: pos.z,
       yaw: this.ghostYaw,
-      width: spec.width,
-      depth: spec.depth,
       height: spec.height,
+      blocksMovement: spec.blocksMovement,
       durability: maxDur,
       maxDurability: maxDur,
       animTimer: 0.25,
     };
     this.facilities.push(fac);
-    this.enterSmashPhase();
-  }
-
-  private tryMovePlacementUnit(unit: UnitState, rawX: number, rawZ: number): void {
-    const zMin = unit.owner === 1 ? ARENA.p1ZoneZMin : ARENA.p2ZoneZMin;
-    const zMax = unit.owner === 1 ? ARENA.p1ZoneZMax : ARENA.p2ZoneZMax;
-    const xBound = ARENA.halfWidth - unit.radius - 0.45;
-    const nx = clamp(rawX, -xBound, xBound);
-    const nz = clamp(rawZ, zMin, zMax);
-
-    for (const other of this.units) {
-      if (!other.alive || other.id === unit.id) continue;
-      if (Math.hypot(other.x - nx, other.z - nz) < unit.radius + other.radius + 0.4) {
-        return;
-      }
-    }
-    unit.x = nx;
-    unit.z = nz;
+    this.enterActionPhase();
   }
 
   private bindCanvasPointers(): void {
@@ -499,94 +611,44 @@ class SmashGameApp {
       try {
         el.setPointerCapture(e.pointerId);
       } catch {
-        // Ignore if pointer capture is unsupported on synthetic/legacy events
+        // Ignore if unsupported
       }
 
       if (this.activePointers.size === 2) {
-        // Restore yaw if switching from pull_smash to 2-finger pinch zoom
-        if (this.dragMode === 'pull_smash' && this.selectedUnitId) {
-          const striker = this.units.find((x) => x.id === this.selectedUnitId);
-          if (striker) striker.yaw = this.pullStartYaw;
-        }
         this.dragMode = 'none';
         this.scene3d.cameraLocked = false;
-        this.scene3d.updateTrajectory(null);
         const pts = Array.from(this.activePointers.values());
         this.lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
         return;
       }
 
       if (this.activePointers.size > 1) return;
-
-      this.pointerDownPos = { x: e.clientX, y: e.clientY };
       this.pointerMovedDist = 0;
 
-      if (this.phase === 'placement') {
-        const picked = this.scene3d.pickUnitAtScreen(
-          e.clientX,
-          e.clientY,
-          this.units,
-          this.activePlayer
-        );
-        if (picked) {
-          this.selectedUnitId = picked.id;
-          this.dragMode = 'place_unit';
-          this.scene3d.cameraLocked = true;
-          this.renderUI();
-          return;
-        }
-        this.dragMode = 'orbit';
-        this.scene3d.cameraLocked = false;
-        return;
-      }
-
-      if (this.phase === 'build') {
+      // In Action phase with an active target enemy, dragging inside the Smash Fan steers the dotted line
+      if (this.phase === 'action' && this.targetedEnemyId) {
         const g = this.scene3d.screenToGround(e.clientX, e.clientY);
-        if (g && Math.hypot(g.x - this.ghostX, g.z - this.ghostZ) < 2.6) {
-          this.dragMode = 'move_ghost';
-          this.scene3d.cameraLocked = true;
-          return;
-        }
-        this.dragMode = 'orbit';
-        this.scene3d.cameraLocked = false;
-        return;
-      }
-
-      if (this.phase === 'smash') {
-        // Check screen proximity or ground proximity to any living friendly unit
-        let picked = this.scene3d.pickUnitAtScreen(
-          e.clientX,
-          e.clientY,
-          this.units,
-          this.activePlayer
+        const enemy = this.units.find(
+          (u) => u.id === this.targetedEnemyId && u.alive
         );
-        if (!picked) {
-          for (const u of this.units) {
-            if (!u.alive || u.owner !== this.activePlayer) continue;
-            const scr = this.scene3d.projectToScreen({
-              x: u.x,
-              y: u.radius,
-              z: u.z,
-            });
-            if (scr.visible && Math.hypot(scr.x - e.clientX, scr.y - e.clientY) <= 46) {
-              picked = u;
-              break;
-            }
+        const angles = this.computeSmashAimAngles();
+        if (g && enemy && angles) {
+          const dx = g.x - enemy.x;
+          const dz = g.z - enemy.z;
+          const dist = Math.hypot(dx, dz);
+          const rawYaw = Math.atan2(dx, dz);
+          const diff = Math.abs(normalizeAngleDiff(rawYaw - angles.baseYaw));
+
+          if (
+            dist >= GRID.cellSize * 0.55 &&
+            dist <= GRID.cellSize * 3.9 &&
+            diff <= angles.fanHalfAngle + 0.35
+          ) {
+            this.dragMode = 'aim_fan';
+            this.scene3d.cameraLocked = true;
+            return;
           }
         }
-
-        if (picked) {
-          this.selectedUnitId = picked.id;
-          this.pullStartYaw = picked.yaw;
-          this.dragMode = 'pull_smash';
-          this.scene3d.cameraLocked = true;
-          this.renderUI();
-          return;
-        }
-
-        this.dragMode = 'orbit';
-        this.scene3d.cameraLocked = false;
-        return;
       }
 
       this.dragMode = 'orbit';
@@ -612,56 +674,16 @@ class SmashGameApp {
         return;
       }
 
-      if (this.dragMode === 'orbit') {
-        this.scene3d.orbitBy(dx, dy);
-        return;
-      }
-
-      if (this.dragMode === 'place_unit' && this.selectedUnitId) {
-        const u = this.units.find((x) => x.id === this.selectedUnitId);
-        const g = this.scene3d.screenToGround(e.clientX, e.clientY);
-        if (u && g) {
-          this.tryMovePlacementUnit(u, g.x, g.z);
-        }
-        return;
-      }
-
-      if (this.dragMode === 'move_ghost' && this.phase === 'build') {
+      if (this.dragMode === 'aim_fan' && this.pointerMovedDist >= 8) {
         const g = this.scene3d.screenToGround(e.clientX, e.clientY);
         if (g) {
-          const type = this.hand[this.selectedHandIdx];
-          const { extX, extZ } = this.getFacilityRotatedExtents(type, this.ghostYaw);
-          const mx = extX + 0.36;
-          const mz = extZ + 0.36;
-          this.ghostX = clamp(g.x, -(ARENA.halfWidth - mx), ARENA.halfWidth - mx);
-          this.ghostZ = clamp(g.z, -(ARENA.halfDepth - mz), ARENA.halfDepth - mz);
-          this.syncBuildGhost();
-          this.updateConfirmBuildButtonState();
+          this.updateAimFromGroundPoint(g.x, g.z);
         }
         return;
       }
 
-      if (this.dragMode === 'pull_smash' && this.selectedUnitId) {
-        const striker = this.units.find((x) => x.id === this.selectedUnitId);
-        if (!striker || !striker.alive) return;
-
-        const { launchVx, launchVz, pullRatio, pullWorldPos } =
-          this.computeSlingshotFromScreen(striker, e.clientX, e.clientY);
-
-        if (pullRatio < 0.12) {
-          striker.yaw = this.pullStartYaw;
-          this.scene3d.updateTrajectory(null);
-        } else {
-          striker.yaw = Math.atan2(launchVx, launchVz);
-          const traj = this.physics.predictTrajectory(
-            striker,
-            launchVx,
-            launchVz,
-            this.units,
-            this.facilities
-          );
-          this.scene3d.updateTrajectory(traj, striker, pullWorldPos);
-        }
+      if (this.dragMode === 'orbit') {
+        this.scene3d.orbitBy(dx, dy);
       }
     });
 
@@ -669,44 +691,15 @@ class SmashGameApp {
       if (!this.activePointers.has(e.pointerId)) return;
       this.activePointers.delete(e.pointerId);
 
-      if (this.dragMode === 'pull_smash' && this.selectedUnitId) {
-        const striker = this.units.find((x) => x.id === this.selectedUnitId);
-        if (striker && striker.alive) {
-          const { launchVx, launchVz, pullRatio } = this.computeSlingshotFromScreen(
-            striker,
-            e.clientX,
-            e.clientY
-          );
-          if (pullRatio >= 0.14) {
-            this.dragMode = 'none';
-            this.launchSmash(striker, launchVx, launchVz);
-            return;
-          }
-          striker.yaw = this.pullStartYaw;
-        }
-        this.scene3d.updateTrajectory(null);
-      } else if (this.pointerMovedDist < 10) {
-        // Clean tap on arena floor!
-        const g = this.scene3d.screenToGround(e.clientX, e.clientY);
-        if (g) {
-          if (this.phase === 'placement' && this.selectedUnitId) {
-            const u = this.units.find((x) => x.id === this.selectedUnitId);
-            if (u) this.tryMovePlacementUnit(u, g.x, g.z);
-          } else if (this.phase === 'build') {
-            const type = this.hand[this.selectedHandIdx];
-            const { extX, extZ } = this.getFacilityRotatedExtents(
-              type,
-              this.ghostYaw
-            );
-            const mx = extX + 0.36;
-            const mz = extZ + 0.36;
-            if (Math.abs(g.x) <= ARENA.halfWidth && Math.abs(g.z) <= ARENA.halfDepth) {
-              this.ghostX = clamp(g.x, -(ARENA.halfWidth - mx), ARENA.halfWidth - mx);
-              this.ghostZ = clamp(g.z, -(ARENA.halfDepth - mz), ARENA.halfDepth - mz);
-              this.syncBuildGhost();
-              this.renderUI();
-            }
-          }
+      if (this.pointerMovedDist < 10) {
+        const cell = this.scene3d.screenToGridCell(e.clientX, e.clientY);
+        const consumedByCell = cell
+          ? this.handleBoardCellTap(cell.col, cell.row)
+          : false;
+
+        if (!consumedByCell && this.dragMode === 'aim_fan') {
+          const g = this.scene3d.screenToGround(e.clientX, e.clientY);
+          if (g) this.updateAimFromGroundPoint(g.x, g.z);
         }
       }
 
@@ -718,58 +711,171 @@ class SmashGameApp {
     el.addEventListener('pointercancel', onEnd);
   }
 
-  private computeSlingshotFromScreen(
-    striker: UnitState,
-    clientX: number,
-    clientY: number
-  ): {
-    launchVx: number;
-    launchVz: number;
-    pullRatio: number;
-    pullWorldPos: { x: number; y: number; z: number };
-  } {
-    const dxPx = clientX - this.pointerDownPos.x;
-    const dyPx = clientY - this.pointerDownPos.y;
-    const distPx = Math.hypot(dxPx, dyPx);
-    const maxPullPx = Math.max(95, Math.min(window.innerWidth, window.innerHeight) * 0.28);
-    const pullRatio = clamp(distPx / maxPullPx, 0, 1);
+  private updateAimFromGroundPoint(gx: number, gz: number): void {
+    const enemy = this.units.find(
+      (u) => u.id === this.targetedEnemyId && u.alive
+    );
+    const angles = this.computeSmashAimAngles();
+    if (!enemy || !angles) return;
 
-    // Camera horizontal basis on XZ plane
-    const camPos = this.scene3d.camera.position;
-    const theta = Math.atan2(camPos.x, camPos.z);
-    const rightX = Math.cos(theta);
-    const rightZ = -Math.sin(theta);
-    const backX = Math.sin(theta);
-    const backZ = Math.cos(theta);
+    const dx = gx - enemy.x;
+    const dz = gz - enemy.z;
+    if (Math.hypot(dx, dz) < 0.25) return;
 
-    const nxPx = distPx > 0.001 ? dxPx / distPx : 0;
-    const nyPx = distPx > 0.001 ? dyPx / distPx : 1;
+    const rawYaw = Math.atan2(dx, dz);
+    const diff = normalizeAngleDiff(rawYaw - angles.baseYaw);
+    const sign = this.getScreenRightYawSign(angles.baseYaw);
+    this.aimOffsetRatio = clamp((diff * sign) / angles.fanHalfAngle, -1, 1);
+    this.refreshSmashAimVisuals();
 
-    // Pull vector in world XZ
-    const pullDirX = nxPx * rightX + nyPx * backX;
-    const pullDirZ = nxPx * rightZ + nyPx * backZ;
+    const slider = document.getElementById('aim-range-slider') as HTMLInputElement | null;
+    if (slider) {
+      slider.value = String(Math.round(this.aimOffsetRatio * 100));
+    }
+  }
 
-    const spec = UNIT_SPECS[striker.type];
-    const launchSpeed = spec.maxLaunchSpeed * pullRatio;
-    const launchVx = -pullDirX * launchSpeed;
-    const launchVz = -pullDirZ * launchSpeed;
+  private handleBoardCellTap(col: number, row: number): boolean {
+    if (this.phase === 'placement') {
+      const clickedOwn = this.units.find(
+        (u) =>
+          u.alive &&
+          u.owner === this.activePlayer &&
+          u.col === col &&
+          u.row === row
+      );
+      if (clickedOwn) {
+        this.selectedUnitId = clickedOwn.id;
+        this.renderUI();
+        return true;
+      }
 
-    const visualLen = pullRatio * 3.4;
-    return {
-      launchVx,
-      launchVz,
-      pullRatio,
-      pullWorldPos: {
-        x: striker.x + pullDirX * visualLen,
-        y: 0.2,
-        z: striker.z + pullDirZ * visualLen,
-      },
-    };
+      const validRows =
+        this.activePlayer === 1 ? GRID.p1Rows : GRID.p2Rows;
+      if (!validRows.includes(row)) return false;
+
+      const occupied = this.units.some(
+        (u) => u.alive && u.col === col && u.row === row
+      );
+      if (occupied) return false;
+
+      const sel = this.units.find(
+        (u) => u.id === this.selectedUnitId && u.alive
+      );
+      if (sel) {
+        sel.col = col;
+        sel.row = row;
+        const p = cellToWorld(col, row);
+        sel.x = p.x;
+        sel.z = p.z;
+        return true;
+      }
+      return false;
+    }
+
+    if (this.phase === 'build') {
+      this.ghostCol = col;
+      this.ghostRow = row;
+      this.syncBuildGhost();
+      this.renderUI();
+      return true;
+    }
+
+    if (this.phase === 'action') {
+      // 1. Tap an adjacent enemy -> select/switch target enemy!
+      const tappedAdjEnemy = this.adjacentEnemies.find(
+        (e) => e.col === col && e.row === row
+      );
+      if (tappedAdjEnemy) {
+        this.setTargetEnemy(tappedAdjEnemy.id);
+        return true;
+      }
+
+      // 2. Tap another friendly unit -> switch active unit!
+      const tappedAlly = this.units.find(
+        (u) =>
+          u.alive &&
+          u.owner === this.activePlayer &&
+          u.id !== this.selectedUnitId &&
+          u.col === col &&
+          u.row === row
+      );
+      if (tappedAlly) {
+        this.selectActionUnit(tappedAlly.id);
+        return true;
+      }
+
+      // 3. Tap a reachable empty cell -> move preview to that cell!
+      const isReachable = this.reachableCells.some(
+        (rc) => rc.col === col && rc.row === row
+      );
+      if (isReachable) {
+        this.setActionDestination(col, row);
+        return true;
+      }
+
+      // 4. Smart Smash Assist: Tap an enemy directly -> move to closest reachable adjacent cell & target it!
+      const tappedEnemy = this.units.find(
+        (u) =>
+          u.alive &&
+          u.owner !== this.activePlayer &&
+          u.col === col &&
+          u.row === row
+      );
+      const curUnit = this.units.find(
+        (u) => u.id === this.selectedUnitId && u.alive
+      );
+      if (tappedEnemy && curUnit) {
+        let bestCell: GridCoord | null = null;
+        let bestDist = Infinity;
+        for (const rc of this.reachableCells) {
+          const dc = Math.abs(rc.col - tappedEnemy.col);
+          const dr = Math.abs(rc.row - tappedEnemy.row);
+          if (dc <= 1 && dr <= 1 && !(dc === 0 && dr === 0)) {
+            const stepCost =
+              Math.hypot(rc.col - curUnit.col, rc.row - curUnit.row) +
+              (dc + dr === 2 ? 0.15 : 0);
+            if (stepCost < bestDist) {
+              bestDist = stepCost;
+              bestCell = rc;
+            }
+          }
+        }
+        if (bestCell) {
+          this.destCol = bestCell.col;
+          this.destRow = bestCell.row;
+          this.adjacentEnemies = getAdjacentEnemies(
+            bestCell.col,
+            bestCell.row,
+            this.activePlayer,
+            this.units
+          );
+          this.setTargetEnemy(tappedEnemy.id);
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private tick(dt: number): void {
     if (this.phase === 'physics' && this.turnCtx) {
-      if (this.hitStopRemaining > 0) {
+      if (this.settleTimer >= 0) {
+        // Smooth 0.22s glide into exact resting grid cell center (no sudden warp!)
+        this.settleTimer += dt;
+        const duration = 0.22;
+        const t = Math.min(1, this.settleTimer / duration);
+        const ease = 1 - (1 - t) ** 3;
+        for (const g of this.settleGlides) {
+          g.unit.x = g.fromX + (g.toX - g.fromX) * ease;
+          g.unit.z = g.fromZ + (g.toZ - g.fromZ) * ease;
+        }
+        if (t >= 1) {
+          this.settleTimer = -1;
+          this.settleGlides = [];
+          const nextPlayer: PlayerId = this.activePlayer === 1 ? 2 : 1;
+          this.enterBuildPhase(nextPlayer);
+        }
+      } else if (this.hitStopRemaining > 0) {
         this.hitStopRemaining = Math.max(0, this.hitStopRemaining - dt);
       } else {
         const { events, allSettled } = this.physics.step(
@@ -781,7 +887,6 @@ class SmashGameApp {
 
         this.handlePhysicsEvents(events);
 
-        // Check team wipeout
         const p1Alive = this.units.some((u) => u.owner === 1 && u.alive);
         const p2Alive = this.units.some((u) => u.owner === 2 && u.alive);
 
@@ -791,15 +896,34 @@ class SmashGameApp {
           } else {
             this.postKoDelay -= dt;
             if (this.postKoDelay <= 0) {
+              this.physics.settleFlyingUnitsToGrid(
+                this.units,
+                this.facilities,
+                true
+              );
               this.finishMatch(!p2Alive ? 1 : 2);
             }
           }
         } else if (allSettled) {
-          const nextPlayer: PlayerId = this.activePlayer === 1 ? 2 : 1;
-          this.enterBuildPhase(nextPlayer);
+          this.settleGlides = this.physics.settleFlyingUnitsToGrid(
+            this.units,
+            this.facilities,
+            false
+          );
+          this.settleTimer = 0;
         }
       }
     }
+
+    const previewDest =
+      this.phase === 'action' && this.selectedUnitId
+        ? {
+            unitId: this.selectedUnitId,
+            col: this.destCol,
+            row: this.destRow,
+            yaw: this.destYaw,
+          }
+        : null;
 
     this.scene3d.syncAndRender(
       dt,
@@ -807,9 +931,11 @@ class SmashGameApp {
       this.facilities,
       this.activePlayer,
       this.selectedUnitId,
+      this.targetedEnemyId,
+      previewDest,
       this.phase
     );
-    this.syncUnitHpTags();
+    this.syncUnitHpTags(previewDest);
   }
 
   private handlePhysicsEvents(events: PhysicsEvent[]): void {
@@ -898,9 +1024,7 @@ class SmashGameApp {
 
     div.innerHTML = `${labelHtml}${dmgHtml}`;
     this.popupLayer.appendChild(div);
-    setTimeout(() => {
-      div.remove();
-    }, 850);
+    setTimeout(() => div.remove(), 850);
   }
 
   private clearUnitHpTags(): void {
@@ -910,7 +1034,9 @@ class SmashGameApp {
     this.hpTagEls.clear();
   }
 
-  private syncUnitHpTags(): void {
+  private syncUnitHpTags(
+    previewDest: { unitId: string; col: number; row: number } | null
+  ): void {
     const liveIds = new Set<string>();
     for (const u of this.units) {
       if (!u.alive) continue;
@@ -930,10 +1056,20 @@ class SmashGameApp {
         this.hpTagEls.set(u.id, tag);
       }
 
+      let px = u.x;
+      let py = u.y;
+      let pz = u.z;
+      if (previewDest && previewDest.unitId === u.id) {
+        const pos = cellToWorld(previewDest.col, previewDest.row);
+        px = pos.x;
+        py = 0;
+        pz = pos.z;
+      }
+
       const scr = this.scene3d.projectToScreen({
-        x: u.x,
-        y: u.y + u.height + 0.48,
-        z: u.z,
+        x: px,
+        y: py + u.height + 0.46,
+        z: pz,
       });
       if (scr.visible && this.phase !== 'team_select') {
         tag.root.style.display = 'flex';
@@ -987,8 +1123,8 @@ class SmashGameApp {
         return '初期配置';
       case 'build':
         return 'ビルド';
-      case 'smash':
-        return 'スマッシュ';
+      case 'action':
+        return this.targetedEnemyId ? 'スマッシュ照準' : '移動・攻撃';
       case 'physics':
         return 'チェイン中';
       case 'game_over':
@@ -1010,18 +1146,6 @@ class SmashGameApp {
     } else {
       banner.classList.remove('active');
     }
-  }
-
-  private updateConfirmBuildButtonState(): void {
-    const btn = document.getElementById('btn-confirm-build') as HTMLButtonElement | null;
-    if (!btn || this.phase !== 'build') return;
-    const type = this.hand[this.selectedHandIdx];
-    btn.disabled = !this.isValidFacilityPlacement(
-      type,
-      this.ghostX,
-      this.ghostZ,
-      this.ghostYaw
-    );
   }
 
   private renderUI(): void {
@@ -1063,7 +1187,7 @@ class SmashGameApp {
       bottomHtml = `
         <div class="bottom-dock">
           <div class="context-chip">${
-            selSpec ? `${selSpec.name}: ${selSpec.roleLabel} (ドラッグで位置調整)` : ''
+            selSpec ? `${selSpec.name}: 自陣2行のマスをタップで配置・回転で射線設定` : ''
           }</div>
           <div class="card-row">
             ${myUnits
@@ -1076,6 +1200,7 @@ class SmashGameApp {
                 }" data-unit-id="${u.id}" style="color:${pCol.hex}">
                     ${getUnitSvg(u.type)}
                     <span class="card-name">${spec.name}</span>
+                    <span class="card-sub">移動 ${spec.moveRange}</span>
                   </button>
                 `;
               })
@@ -1093,15 +1218,10 @@ class SmashGameApp {
     } else if (this.phase === 'build') {
       const selType = this.hand[this.selectedHandIdx];
       const selFacSpec = FACILITY_SPECS[selType];
-      const valid = this.isValidFacilityPlacement(
-        selType,
-        this.ghostX,
-        this.ghostZ,
-        this.ghostYaw
-      );
+      const valid = this.isCellEmptyForBuild(this.ghostCol, this.ghostRow);
       bottomHtml = `
         <div class="bottom-dock">
-          <div class="context-chip">${selFacSpec.name} — ${selFacSpec.shortDesc}</div>
+          <div class="context-chip">${selFacSpec.name} (1マス) — ${selFacSpec.shortDesc}</div>
           <div class="card-row">
             ${this.hand
               .map((t, idx) => {
@@ -1129,13 +1249,55 @@ class SmashGameApp {
           </div>
         </div>
       `;
-    } else if (this.phase === 'smash') {
+    } else if (this.phase === 'action') {
       const myUnits = this.units.filter(
         (u) => u.owner === this.activePlayer && u.alive
       );
+      const hasTarget = Boolean(this.targetedEnemyId);
+
+      const hintText = hasTarget
+        ? '扇形内のドラッグまたはバーで点線軌道を調整してSMASH'
+        : '光るマスへ移動（隣接する敵がいれば攻撃可能）';
+
+      const sliderHtml = hasTarget
+        ? `
+          <div class="aim-slider-wrap">
+            <span class="aim-slider-lbl">軌道調整</span>
+            <input
+              type="range"
+              id="aim-range-slider"
+              class="aim-slider"
+              min="-100"
+              max="100"
+              value="${Math.round(this.aimOffsetRatio * 100)}"
+            />
+          </div>
+        `
+        : '';
+
+      const actionButtonsHtml = hasTarget
+        ? `
+          <div class="control-row">
+            <button class="ctrl-btn" id="btn-move-wait" title="攻撃せず待機">待機</button>
+            <button class="ctrl-btn smash-fire" id="btn-smash-fire">
+              ${ICONS.smash}<span>SMASH!</span>
+            </button>
+          </div>
+        `
+        : `
+          <div class="control-row">
+            <button class="ctrl-btn" id="btn-rot-left" title="向き左回転">${ICONS.rotateLeft}</button>
+            <button class="ctrl-btn" id="btn-rot-right" title="向き右回転">${ICONS.rotateRight}</button>
+            <button class="ctrl-btn primary p${this.activePlayer}" id="btn-move-wait">
+              ${ICONS.check}<span>移動待機</span>
+            </button>
+          </div>
+        `;
+
       bottomHtml = `
         <div class="bottom-dock">
-          <div class="context-chip">自ユニットを引っ張って発射</div>
+          <div class="context-chip">${hintText}</div>
+          ${sliderHtml}
           <div class="card-row">
             ${myUnits
               .map((u) => {
@@ -1147,12 +1309,13 @@ class SmashGameApp {
                 }" data-unit-id="${u.id}" style="color:${pCol.hex}">
                     ${getUnitSvg(u.type)}
                     <span class="card-name">${spec.name}</span>
-                    <span class="card-sub">HP ${u.hp}</span>
+                    <span class="card-sub">移動${spec.moveRange} / HP${u.hp}</span>
                   </button>
                 `;
               })
               .join('')}
           </div>
+          ${actionButtonsHtml}
         </div>
       `;
     } else {
@@ -1361,7 +1524,6 @@ class SmashGameApp {
       }
     });
 
-    // Team Select events
     this.uiRoot.querySelectorAll<HTMLElement>('[data-slot-idx]').forEach((el) => {
       el.addEventListener('click', () => {
         const idx = Number(el.dataset.slotIdx);
@@ -1397,15 +1559,19 @@ class SmashGameApp {
       }
     });
 
-    // Unit Selection Cards (Placement & Smash)
     this.uiRoot.querySelectorAll<HTMLElement>('[data-unit-id]').forEach((el) => {
       el.addEventListener('click', () => {
-        this.selectedUnitId = el.dataset.unitId ?? null;
-        this.renderUI();
+        const uid = el.dataset.unitId ?? null;
+        if (!uid) return;
+        if (this.phase === 'action') {
+          this.selectActionUnit(uid);
+        } else {
+          this.selectedUnitId = uid;
+          this.renderUI();
+        }
       });
     });
 
-    // Hand Cards (Build)
     this.uiRoot.querySelectorAll<HTMLElement>('[data-hand-idx]').forEach((el) => {
       el.addEventListener('click', () => {
         this.selectedHandIdx = Number(el.dataset.handIdx);
@@ -1414,26 +1580,27 @@ class SmashGameApp {
       });
     });
 
-    // Rotate buttons
     document.getElementById('btn-rot-left')?.addEventListener('click', () => {
       if (this.phase === 'placement' && this.selectedUnitId) {
         const u = this.units.find((x) => x.id === this.selectedUnitId);
-        if (u) u.yaw += Math.PI / 8;
+        if (u) u.yaw += Math.PI / 4;
       } else if (this.phase === 'build') {
         this.ghostYaw += Math.PI / 4;
         this.syncBuildGhost();
-        this.updateConfirmBuildButtonState();
+      } else if (this.phase === 'action') {
+        this.destYaw += Math.PI / 4;
       }
     });
 
     document.getElementById('btn-rot-right')?.addEventListener('click', () => {
       if (this.phase === 'placement' && this.selectedUnitId) {
         const u = this.units.find((x) => x.id === this.selectedUnitId);
-        if (u) u.yaw -= Math.PI / 8;
+        if (u) u.yaw -= Math.PI / 4;
       } else if (this.phase === 'build') {
         this.ghostYaw -= Math.PI / 4;
         this.syncBuildGhost();
-        this.updateConfirmBuildButtonState();
+      } else if (this.phase === 'action') {
+        this.destYaw -= Math.PI / 4;
       }
     });
 
@@ -1447,12 +1614,26 @@ class SmashGameApp {
 
     document.getElementById('btn-skip-build')?.addEventListener('click', () => {
       if (this.phase === 'build') {
-        this.enterSmashPhase();
+        this.enterActionPhase();
       }
     });
 
     document.getElementById('btn-confirm-build')?.addEventListener('click', () => {
       this.confirmBuild();
+    });
+
+    const aimSlider = document.getElementById('aim-range-slider') as HTMLInputElement | null;
+    aimSlider?.addEventListener('input', () => {
+      this.aimOffsetRatio = clamp(Number(aimSlider.value) / 100, -1, 1);
+      this.refreshSmashAimVisuals();
+    });
+
+    document.getElementById('btn-smash-fire')?.addEventListener('click', () => {
+      this.executeSmash();
+    });
+
+    document.getElementById('btn-move-wait')?.addEventListener('click', () => {
+      this.executeMoveWait();
     });
 
     document.getElementById('btn-play-again')?.addEventListener('click', () => {
@@ -1461,4 +1642,4 @@ class SmashGameApp {
   }
 }
 
-new SmashGameApp();
+new SmashBordersGame();
