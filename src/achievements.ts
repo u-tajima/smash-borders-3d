@@ -40,6 +40,12 @@ export const ACHIEVEMENTS: AchievementDef[] = [
     unlockHint: '解放枠: 重火器トラップ施設',
   },
   {
+    id: 'core_crash',
+    title: 'レッキング・コア',
+    conditionText: '敵キャラを吹き飛ばして敵の本丸に激突させる',
+    unlockHint: '解放枠: 攻城戦術モジュール',
+  },
+  {
     id: 'flawless_win',
     title: 'パーフェクト・スクワッド',
     conditionText: '味方3体が全員生存した状態で勝利',
@@ -114,6 +120,7 @@ export function evaluateAchievements(
     tryUnlock('double_followup');
   }
   if (stats.spikeKos >= 1) tryUnlock('spike_ko');
+  if (stats.hqCrashHits >= 1) tryUnlock('core_crash');
 
   if (opts.matchFinished) {
     save.totalMatches += 1;

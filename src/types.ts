@@ -1,24 +1,31 @@
 export type PlayerId = 1 | 2;
 
-export type UnitType = 'power' | 'sniper' | 'tricker';
+export type UnitType = 'power' | 'sniper' | 'tricker' | 'tank';
 
-export type FacilityType = 'bumper' | 'accel' | 'jumppad' | 'spike' | 'block';
+export type FacilityType = 'hq' | 'bumper' | 'accel' | 'jumppad' | 'spike' | 'block';
+
+export type EditableFacilityType = Exclude<FacilityType, 'hq'>;
 
 /**
- * Explicit State Machine:
- * - team_select / placement : Match setup
- * - tactics (State A)       : Bird's-eye grid movement, 1-per-turn cuboid facility build, tap attackable enemy -> State B, or Wait
- * - smash_aim (State B)     : TPS camera behind attacker, 3D fan sector, horizontal swipe aim, 3D parabola + hit reticle, oscillating timing gauge + SMASH! / Cancel
- * - physics (State C)       : 3D knockback flight, cuboid side & roof collisions, ground bounce, ally follow-ups, enemy chains -> settle -> next turn State A
- * - game_over               : Match result
+ * Game Flow & Explicit State Separation:
+ * - setup       : P1 / P2 select pre-built half-map (or open map_edit) & 3-unit squad
+ * - map_edit    : 3D 8x4 Half-Map Editor saved to localStorage
+ * - placement   : P1 / P2 place 3 units onto their assembled half-map
+ * - tactics     : State A (Overview camera: move unit, tap attackable enemy OR enemy HQ -> State B, or Wait)
+ * - smash_aim   : State B (TPS camera behind attacker, swipe angle, 3D parabola + hit reticle, timing gauge + SMASH! / Cancel)
+ * - physics     : State C (3D flight, Tank anchor stop, HQ crash damage, cuboid side/roof bounce, ally follow-ups -> next turn State A)
+ * - game_over   : Victory by Enemy Annihilation OR HQ Destruction
  */
 export type GamePhase =
-  | 'team_select'
+  | 'setup'
+  | 'map_edit'
   | 'placement'
   | 'tactics'
   | 'smash_aim'
   | 'physics'
   | 'game_over';
+
+export type VictoryReason = 'hq_destroyed' | 'annihilation';
 
 export type SmashTimingGrade = 'PERFECT' | 'GREAT' | 'GOOD' | 'BAD';
 
@@ -48,6 +55,8 @@ export interface UnitSpec {
   radius: number;
   height: number;
   mass: number;
+  knockbackResist: number; // 1.0 = normal, 0.34 = Tank heavy knockback resistance!
+  isAnchor: boolean; // Catches & stops flying teammates!
   maxHp: number;
   smashDamage: number;
   smashHorizontalSpeed: number;
@@ -67,6 +76,8 @@ export interface UnitState {
   radius: number;
   height: number;
   mass: number;
+  knockbackResist: number;
+  isAnchor: boolean;
   col: number;
   row: number;
   x: number;
@@ -94,25 +105,27 @@ export interface FacilitySpec {
   type: FacilityType;
   name: string;
   shortDesc: string;
-  spanCols: number; // 1 or 2
-  spanRows: number; // 1 or 2
+  spanCols: number;
+  spanRows: number;
   height: number;
   blocksMovement: boolean;
+  cost: number;
+  maxDurability: number;
 }
 
 export interface FacilityState {
   id: string;
-  owner: PlayerId | 0; // 0 = neutral map structure
+  owner: PlayerId | 0;
   type: FacilityType;
-  col: number; // Anchor top-left col (occupies col .. col + spanCols - 1)
-  row: number; // Anchor top-left row (occupies row .. row + spanRows - 1)
+  col: number;
+  row: number;
   spanCols: number;
   spanRows: number;
-  x: number; // World center X of occupied cells
-  z: number; // World center Z of occupied cells
-  width: number; // Exact snug width = spanCols * cellSize
-  depth: number; // Exact snug depth = spanRows * cellSize
-  yaw: number; // Multiples of PI/2 so cuboids stay 100% flush with grid
+  x: number;
+  z: number;
+  width: number;
+  depth: number;
+  yaw: number;
   height: number;
   blocksMovement: boolean;
   durability: number;
@@ -120,17 +133,44 @@ export interface FacilityState {
   animTimer: number;
 }
 
+/**
+ * Half-board map blueprint (8 cols x 4 localRows: localRow 0 = center frontline, localRow 3 = back wall).
+ */
+export interface HalfMapPlacement {
+  type: EditableFacilityType;
+  localCol: number; // 0..7
+  localRow: number; // 0..3
+  localYaw: number; // Multiples of PI/2 (Math.PI = facing opponent in P1 view)
+}
+
+export interface HalfMapPreset {
+  id: string;
+  name: string;
+  hqLocalCol: number; // 2x2 HQ occupies localCol..localCol+1, localRow..localRow+1
+  hqLocalRow: number; // 1 or 2 (so 2x2 stays inside 0..3)
+  items: HalfMapPlacement[];
+}
+
+export type SmashTarget =
+  | { kind: 'unit'; unitId: string }
+  | { kind: 'hq'; facilityId: string };
+
 export interface TrajectoryResult {
   points: Vec3[];
   hitPoint: Vec3 | null;
   hitNormal: Vec3 | null;
   reflectPoints: Vec3[];
+  hitsEnemyHq: boolean;
   landingCell: GridCoord | null;
 }
 
 export interface PhysicsEvent {
   kind:
     | 'smash'
+    | 'hq_direct_smash'
+    | 'hq_crash'
+    | 'hq_destroy'
+    | 'anchor_stop'
     | 'wall'
     | 'roof_bounce'
     | 'ground_bounce'
@@ -144,6 +184,7 @@ export interface PhysicsEvent {
     | 'follow_power'
     | 'follow_sniper'
     | 'follow_tricker'
+    | 'follow_tank'
     | 'enemy_chain'
     | 'ko';
   position: Vec3;
@@ -155,6 +196,7 @@ export interface PhysicsEvent {
   shakeIntensity?: number;
   hitStopSec?: number;
   targetUnitId?: string;
+  targetFacilityId?: string;
   aerialKo?: boolean;
   spikeKo?: boolean;
 }
@@ -165,6 +207,7 @@ export interface MatchStats {
   currentTurnFollowUps: number;
   aerialKos: number;
   spikeKos: number;
+  hqCrashHits: number;
   turnsPlayed: number;
 }
 

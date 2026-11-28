@@ -10,10 +10,17 @@ export const ICONS = {
   close: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
   smash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
   wait: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>`,
+  editMap: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>`,
+  erase: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>`,
 };
 
 export function getUnitSvg(type: UnitType): string {
   switch (type) {
+    case 'tank':
+      return `<svg viewBox="0 0 40 40" fill="none">
+        <polygon points="20,27 34,31 20,36 6,31" fill="rgba(245,158,11,0.28)" stroke="#f59e0b" stroke-width="1.8"/>
+        <path d="M11 10h18v11c0 6-9 10-9 10s-9-4-9-10V10z" fill="currentColor" fill-opacity="0.9" stroke="#fff" stroke-width="1.7"/>
+      </svg>`;
     case 'power':
       return `<svg viewBox="0 0 40 40" fill="none">
         <ellipse cx="20" cy="31" rx="15" ry="5" fill="rgba(239,68,68,0.28)" stroke="#ef4444" stroke-width="1.8"/>
@@ -34,6 +41,12 @@ export function getUnitSvg(type: UnitType): string {
 
 export function getFacilitySvg(type: FacilityType): string {
   switch (type) {
+    case 'hq':
+      return `<svg viewBox="0 0 44 44" fill="none">
+        <rect x="8" y="14" width="28" height="22" rx="3" fill="#1e293b" stroke="#fde047" stroke-width="2"/>
+        <circle cx="22" cy="24" r="6.5" fill="#fde047"/>
+        <path d="M15 14V9h14v5" stroke="#fde047" stroke-width="2"/>
+      </svg>`;
     case 'bumper':
       return `<svg viewBox="0 0 44 44" fill="none">
         <rect x="9" y="8" width="26" height="28" rx="2" fill="#27272a" stroke="#52525b" stroke-width="1.6"/>
