@@ -289,47 +289,85 @@ input {
 }
 
 .deck-summary-strip {
+  position: relative;
+  border-radius: 15px;
+  overflow: hidden;
+  border: 1.5px solid rgba(56, 189, 248, 0.4);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  min-height: 118px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.hero-banner-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 42%;
+  z-index: 0;
+}
+
+.hero-banner-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(7, 11, 22, 0.14) 0%,
+    rgba(7, 11, 22, 0.58) 55%,
+    rgba(7, 11, 22, 0.94) 100%
+  );
+  z-index: 1;
+}
+
+.hero-banner-content {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: 13px;
-  background: rgba(15, 23, 42, 0.88);
-  border: 1px solid rgba(148, 163, 184, 0.24);
+  padding: 10px 12px;
+}
+
+.unit-portrait-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 18%;
+  display: block;
 }
 
 .dss-units {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
 }
 
 .dss-unit-icon {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: rgba(34, 211, 238, 0.14);
-  border: 1px solid rgba(34, 211, 238, 0.45);
-  color: var(--p1);
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.9);
+  border: 2px solid var(--p1);
+  box-shadow: 0 2px 10px rgba(34, 211, 238, 0.4);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
-.dss-unit-icon svg {
-  width: 22px;
-  height: 22px;
-}
-
 .dss-map {
   font-size: 11px;
   font-weight: 800;
-  color: #cbd5e1;
-  background: rgba(30, 41, 59, 0.85);
+  color: #f8fafc;
+  background: rgba(15, 23, 42, 0.85);
+  backdrop-filter: blur(6px);
   padding: 5px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 9px;
+  border: 1px solid rgba(125, 211, 252, 0.45);
 }
 
 /* Story Stage Cards */
@@ -410,13 +448,16 @@ input {
 .enemy-mini-icons {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  color: var(--p2);
+  gap: 4px;
 }
 
-.enemy-mini-icons svg {
-  width: 17px;
-  height: 17px;
+.enemy-mini-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1.5px solid var(--p2);
+  background: #0f172a;
 }
 
 .battle-go-btn {
@@ -589,27 +630,65 @@ input {
 }
 
 .deck-slot-card {
-  height: 78px;
+  height: 92px;
   border-radius: 13px;
-  border: 2px solid rgba(148, 163, 184, 0.3);
-  background: rgba(15, 23, 42, 0.88);
+  border: 2px solid rgba(148, 163, 184, 0.32);
+  background: rgba(15, 23, 42, 0.9);
   color: var(--p1);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
+  gap: 3px;
+  padding: 4px;
   cursor: pointer;
 }
 
 .deck-slot-card.active {
   border-color: var(--gold);
-  box-shadow: 0 0 14px rgba(253, 224, 71, 0.28);
+  box-shadow: 0 0 14px rgba(253, 224, 71, 0.35);
 }
 
-.deck-slot-card svg {
-  width: 34px;
-  height: 34px;
+.deck-slot-avatar {
+  width: 48px;
+  height: 48px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1.5px solid currentColor;
+  background: #0b1324;
+}
+
+.roster-avatar {
+  width: 54px;
+  height: 54px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1.5px solid rgba(56, 189, 248, 0.5);
+  background: #0b1324;
+}
+
+.inspect-avatar {
+  width: 56px;
+  height: 56px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 2px solid var(--p1);
+  flex-shrink: 0;
+}
+
+.map2d-unit-avatar-clip {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  overflow: hidden;
+}
+
+.unit-pill-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1.5px solid currentColor;
 }
 
 .deck-slot-name {

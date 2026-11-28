@@ -10,6 +10,12 @@ import {
   worldToCell,
 } from './constants';
 import {
+  buildCityEnvironment,
+  buildDetailedFacilityModel,
+  buildUnitCharacterModel,
+  getArenaTileTexture,
+} from './models3d';
+import {
   FacilityState,
   FacilityType,
   GamePhase,
@@ -136,12 +142,12 @@ export class Scene3D {
   constructor(container: HTMLElement) {
     this.container = container;
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x080e1a);
-    this.scene.fog = new THREE.FogExp2(0x080e1a, 0.009);
+    this.scene.background = new THREE.Color(0x38bdf8);
+    this.scene.fog = new THREE.FogExp2(0x7dd3fc, 0.0042);
 
     const w = container.clientWidth || window.innerWidth;
     const h = container.clientHeight || window.innerHeight;
-    this.camera = new THREE.PerspectiveCamera(46, w / h, 0.4, 180);
+    this.camera = new THREE.PerspectiveCamera(46, w / h, 0.4, 240);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -149,11 +155,14 @@ export class Scene3D {
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(w, h);
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
     container.appendChild(this.renderer.domElement);
 
     this.shadowTex = createShadowTexture();
 
     this.setupLights();
+    buildCityEnvironment(this.scene);
     this.buildArena8x8();
     this.buildSmashAimVisuals();
 
@@ -165,15 +174,15 @@ export class Scene3D {
   }
 
   private setupLights(): void {
-    const hemi = new THREE.HemisphereLight(0xbfe0ff, 0x1e293b, 1.2);
+    const hemi = new THREE.HemisphereLight(0xe0f2fe, 0x334155, 1.35);
     this.scene.add(hemi);
 
-    const dir = new THREE.DirectionalLight(0xffffff, 1.4);
-    dir.position.set(14, 28, 16);
-    this.scene.add(dir);
+    const sun = new THREE.DirectionalLight(0xfffbeb, 1.55);
+    sun.position.set(16, 32, 18);
+    this.scene.add(sun);
 
-    const rim = new THREE.DirectionalLight(0x38bdf8, 0.55);
-    rim.position.set(-16, 14, -14);
+    const rim = new THREE.DirectionalLight(0x38bdf8, 0.65);
+    rim.position.set(-18, 16, -16);
     this.scene.add(rim);
   }
 
@@ -307,12 +316,14 @@ export class Scene3D {
 
     const baseTileGeo = new THREE.PlaneGeometry(cs, cs);
     const evenMat = new THREE.MeshStandardMaterial({
-      color: 0x0f172a,
-      roughness: 0.86,
+      map: getArenaTileTexture(true),
+      roughness: 0.78,
+      metalness: 0.14,
     });
     const oddMat = new THREE.MeshStandardMaterial({
-      color: 0x162238,
-      roughness: 0.86,
+      map: getArenaTileTexture(false),
+      roughness: 0.78,
+      metalness: 0.14,
     });
     const overlayGeo = new THREE.PlaneGeometry(cs * 0.94, cs * 0.94);
 
@@ -715,46 +726,13 @@ export class Scene3D {
     const followGroup = new THREE.Group();
     const followMaterials: THREE.MeshBasicMaterial[] = [];
 
-    const teamCol = TEAM_COLORS[u.owner].num;
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: teamCol,
-      roughness: 0.3,
-      metalness: 0.38,
-      emissive: teamCol,
-      emissiveIntensity: 0.22,
-    });
-    const accentMat = new THREE.MeshStandardMaterial({
-      color: 0xf8fafc,
-      roughness: 0.25,
-      metalness: 0.55,
-    });
+    // Articulated 3D Tactical Agent Model (from models3d.ts)
+    const rig = buildUnitCharacterModel(u);
+    bodyGroup.add(rig.bodyRoot);
 
     let sniperBoxGroup: THREE.Group | undefined;
 
     if (u.type === 'tank') {
-      const hexCore = new THREE.Mesh(
-        new THREE.CylinderGeometry(u.radius * 0.92, u.radius * 1.02, u.height, 6),
-        bodyMat
-      );
-      hexCore.position.y = u.height * 0.5;
-      bodyGroup.add(hexCore);
-
-      const shieldMat = new THREE.MeshStandardMaterial({
-        color: 0xfef08a,
-        emissive: 0xf59e0b,
-        emissiveIntensity: 0.32,
-        roughness: 0.28,
-        metalness: 0.6,
-      });
-      for (const sz of [1, -1]) {
-        const shield = new THREE.Mesh(
-          new THREE.BoxGeometry(u.radius * 1.35, u.height * 0.72, 0.18),
-          shieldMat
-        );
-        shield.position.set(0, u.height * 0.52, sz * (u.radius * 0.88));
-        bodyGroup.add(shield);
-      }
-
       const hexFillMat = new THREE.MeshBasicMaterial({
         color: 0xf59e0b,
         transparent: true,
@@ -792,21 +770,6 @@ export class Scene3D {
       followGroup.add(hexDisk, hexRim);
       followMaterials.push(hexFillMat, hexRimMat);
     } else if (u.type === 'power') {
-      const sphere = new THREE.Mesh(
-        new THREE.SphereGeometry(u.radius, 24, 20),
-        bodyMat
-      );
-      sphere.position.y = u.radius;
-      bodyGroup.add(sphere);
-
-      const belt = new THREE.Mesh(
-        new THREE.TorusGeometry(u.radius * 0.96, 0.1, 10, 28),
-        accentMat
-      );
-      belt.rotation.x = Math.PI / 2;
-      belt.position.y = u.radius;
-      bodyGroup.add(belt);
-
       const zoneFillMat = new THREE.MeshBasicMaterial({
         color: 0xef4444,
         transparent: true,
@@ -844,20 +807,6 @@ export class Scene3D {
       followGroup.add(zoneDisk, zoneRim);
       followMaterials.push(zoneFillMat, zoneRimMat);
     } else if (u.type === 'sniper') {
-      const cyl = new THREE.Mesh(
-        new THREE.CylinderGeometry(u.radius * 0.85, u.radius, u.height, 20),
-        bodyMat
-      );
-      cyl.position.y = u.height * 0.5;
-      bodyGroup.add(cyl);
-
-      const barrel = new THREE.Mesh(
-        new THREE.BoxGeometry(0.22, 0.22, u.radius + 0.65),
-        accentMat
-      );
-      barrel.position.set(0, u.height * 0.66, u.radius * 0.65);
-      bodyGroup.add(barrel);
-
       sniperBoxGroup = new THREE.Group();
       const laserBoxMat = new THREE.MeshBasicMaterial({
         color: 0x34d399,
@@ -889,21 +838,6 @@ export class Scene3D {
       followGroup.add(sniperBoxGroup);
       followMaterials.push(laserBoxMat, coreBeamMat);
     } else {
-      const core = new THREE.Mesh(
-        new THREE.OctahedronGeometry(u.radius * 1.05, 1),
-        bodyMat
-      );
-      core.position.y = u.radius + 0.06;
-      bodyGroup.add(core);
-
-      const halo = new THREE.Mesh(
-        new THREE.TorusGeometry(u.radius * 1.15, 0.055, 8, 24),
-        accentMat
-      );
-      halo.rotation.x = Math.PI / 2;
-      halo.position.y = u.radius + 0.06;
-      bodyGroup.add(halo);
-
       const ringY = FOLLOW_ZONES.tricker.ringCenterY;
       const torusMat = new THREE.MeshBasicMaterial({
         color: 0x3b82f6,
@@ -1044,410 +978,15 @@ export class Scene3D {
     isGhost = false,
     shrouded = false
   ): FacilityVisual {
-    const root = new THREE.Group();
     const spec = FACILITY_SPECS[type];
-    const W = spec.spanCols * GRID.cellSize;
-    const D = spec.spanRows * GRID.cellSize;
-
-    // Unrevealed Enemy Facility: Uniform Mysterious Hologram Shroud Cuboid (presence known, type hidden!)
-    if (shrouded) {
-      const shroudH = 2.5;
-      const shroudGeo = new THREE.BoxGeometry(W, shroudH, D);
-      const shroudMat = new THREE.MeshStandardMaterial({
-        color: 0x1e293b,
-        emissive: 0x0f172a,
-        emissiveIntensity: 0.4,
-        roughness: 0.72,
-        metalness: 0.25,
-      });
-      const shroudBox = new THREE.Mesh(shroudGeo, shroudMat);
-      shroudBox.position.y = shroudH * 0.5;
-      root.add(shroudBox);
-
-      const edges = new THREE.LineSegments(
-        new THREE.EdgesGeometry(shroudGeo),
-        new THREE.LineBasicMaterial({
-          color: 0x64748b,
-          transparent: true,
-          opacity: 0.85,
-        })
-      );
-      edges.position.y = shroudH * 0.5;
-      root.add(edges);
-
-      const shroudBeacon = new THREE.Mesh(
-        new THREE.OctahedronGeometry(spec.spanCols === 2 ? 0.55 : 0.36, 0),
-        new THREE.MeshBasicMaterial({
-          color: 0x94a3b8,
-          wireframe: true,
-        })
-      );
-      shroudBeacon.position.y = shroudH + 0.55;
-      root.add(shroudBeacon);
-
-      return {
-        type,
-        owner,
-        shrouded: true,
-        spanCols: spec.spanCols,
-        spanRows: spec.spanRows,
-        root,
-        shroudBeacon,
-      };
-    }
-
-    const H = spec.height;
-
-    if (type === 'hq') {
-      const teamNum =
-        owner === 1
-          ? TEAM_COLORS[1].num
-          : owner === 2
-          ? TEAM_COLORS[2].num
-          : 0xfde047;
-
-      const baseH = H * 0.72;
-      const baseGeo = new THREE.BoxGeometry(W, baseH, D);
-      const baseMat = new THREE.MeshStandardMaterial({
-        color: 0x1e293b,
-        roughness: 0.55,
-        metalness: 0.35,
-        transparent: isGhost,
-        opacity: isGhost ? 0.6 : 1,
-      });
-      const baseBox = new THREE.Mesh(baseGeo, baseMat);
-      baseBox.position.y = baseH * 0.5;
-      root.add(baseBox);
-
-      const band = new THREE.Mesh(
-        new THREE.BoxGeometry(W * 1.005, 0.28, D * 1.005),
-        new THREE.MeshStandardMaterial({
-          color: teamNum,
-          emissive: teamNum,
-          emissiveIntensity: 0.65,
-          roughness: 0.25,
-        })
-      );
-      band.position.y = baseH - 0.22;
-      root.add(band);
-
-      const hqCoreOrb = new THREE.Mesh(
-        new THREE.OctahedronGeometry(0.92, 2),
-        new THREE.MeshStandardMaterial({
-          color: 0xfef08a,
-          emissive: teamNum,
-          emissiveIntensity: 0.95,
-          roughness: 0.15,
-        })
-      );
-      hqCoreOrb.position.y = baseH + 0.65;
-      root.add(hqCoreOrb);
-
-      const hqRing = new THREE.Mesh(
-        new THREE.TorusGeometry(1.45, 0.1, 10, 32),
-        new THREE.MeshBasicMaterial({ color: teamNum })
-      );
-      hqRing.rotation.x = Math.PI / 2;
-      hqRing.position.y = baseH + 0.65;
-      root.add(hqRing);
-
-      const edges = new THREE.LineSegments(
-        new THREE.EdgesGeometry(baseGeo),
-        new THREE.LineBasicMaterial({ color: teamNum, transparent: true, opacity: 0.8 })
-      );
-      edges.position.y = baseH * 0.5;
-      root.add(edges);
-
-      return {
-        type,
-        owner,
-        shrouded: false,
-        spanCols: spec.spanCols,
-        spanRows: spec.spanRows,
-        root,
-        hqCoreOrb,
-        hqRing,
-      };
-    }
-
-    if (type === 'bumper') {
-      const frontThick = 0.16;
-      const bodyD = D - frontThick;
-
-      const backMat = new THREE.MeshStandardMaterial({
-        color: 0x27272a,
-        roughness: 0.85,
-        metalness: 0.18,
-        transparent: isGhost,
-        opacity: isGhost ? 0.55 : 1,
-      });
-      const bodyMesh = new THREE.Mesh(new THREE.BoxGeometry(W, H, bodyD), backMat);
-      bodyMesh.position.set(0, H * 0.5, -frontThick * 0.5);
-      root.add(bodyMesh);
-
-      const frontMat = new THREE.MeshStandardMaterial({
-        color: 0x00ffa3,
-        emissive: 0x00ffa3,
-        emissiveIntensity: 0.65,
-        roughness: 0.22,
-        transparent: isGhost,
-        opacity: isGhost ? 0.72 : 1,
-      });
-      const frontMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(W, H, frontThick),
-        frontMat
-      );
-      frontMesh.position.set(0, H * 0.5, bodyD * 0.5);
-      root.add(frontMesh);
-
-      const wire = new THREE.LineSegments(
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(W, H, D)),
-        new THREE.LineBasicMaterial({ color: 0x52525b, transparent: true, opacity: 0.7 })
-      );
-      wire.position.y = H * 0.5;
-      root.add(wire);
-
-      const roofArrowGeo = new THREE.ConeGeometry(0.42, 0.7, 3);
-      roofArrowGeo.rotateX(Math.PI / 2);
-      const roofArrow = new THREE.Mesh(
-        roofArrowGeo,
-        new THREE.MeshBasicMaterial({ color: 0x00ffa3 })
-      );
-      roofArrow.position.set(0, H + 0.06, 0.25);
-      root.add(roofArrow);
-
-      return {
-        type,
-        owner,
-        shrouded: false,
-        spanCols: spec.spanCols,
-        spanRows: spec.spanRows,
-        root,
-        bumperFrontMat: frontMat,
-      };
-    }
-
-    if (type === 'block' || type === 'tower') {
-      const isTower = type === 'tower';
-      const blockMat = new THREE.MeshStandardMaterial({
-        color: isTower ? 0x1e3a5f : 0x334155,
-        roughness: 0.64,
-        metalness: 0.28,
-        emissive: isTower ? 0x0c4a6e : 0x0f172a,
-        emissiveIntensity: 0.32,
-        transparent: isGhost,
-        opacity: isGhost ? 0.58 : 1,
-      });
-      const boxGeo = new THREE.BoxGeometry(W, H, D);
-      const box = new THREE.Mesh(boxGeo, blockMat);
-      box.position.y = H * 0.5;
-      root.add(box);
-
-      // Walkable Rooftop Platform Pad (clearly signals climbable rooftop!)
-      const roofPad = new THREE.Mesh(
-        new THREE.BoxGeometry(W * 0.88, 0.1, D * 0.88),
-        new THREE.MeshStandardMaterial({
-          color: isTower ? 0x0ea5e9 : 0x475569,
-          emissive: 0x38bdf8,
-          emissiveIntensity: isTower ? 0.28 : 0.14,
-          roughness: 0.45,
-        })
-      );
-      roofPad.position.y = H + 0.03;
-      root.add(roofPad);
-
-      const edges = new THREE.LineSegments(
-        new THREE.EdgesGeometry(boxGeo),
-        new THREE.LineBasicMaterial({
-          color: isTower ? 0x38bdf8 : 0x94a3b8,
-          transparent: true,
-          opacity: 0.72,
-        })
-      );
-      edges.position.y = H * 0.5;
-      root.add(edges);
-
-      return {
-        type,
-        owner,
-        shrouded: false,
-        spanCols: spec.spanCols,
-        spanRows: spec.spanRows,
-        root,
-      };
-    }
-
-    if (type === 'accel') {
-      const boxGeo = new THREE.BoxGeometry(W, H, D);
-      const plate = new THREE.Mesh(
-        boxGeo,
-        new THREE.MeshStandardMaterial({
-          color: 0x1e293b,
-          roughness: 0.55,
-          transparent: isGhost,
-          opacity: isGhost ? 0.55 : 1,
-        })
-      );
-      plate.position.y = H * 0.5;
-      root.add(plate);
-
-      const edges = new THREE.LineSegments(
-        new THREE.EdgesGeometry(boxGeo),
-        new THREE.LineBasicMaterial({ color: 0xfacc15 })
-      );
-      edges.position.y = H * 0.5;
-      root.add(edges);
-
-      const chevrons: THREE.Mesh[] = [];
-      const chevShape = new THREE.Shape();
-      chevShape.moveTo(-0.76, -0.25);
-      chevShape.lineTo(0, 0.3);
-      chevShape.lineTo(0.76, -0.25);
-      chevShape.lineTo(0.52, -0.38);
-      chevShape.lineTo(0, 0.02);
-      chevShape.lineTo(-0.52, -0.38);
-      chevShape.closePath();
-      const chevGeo = new THREE.ShapeGeometry(chevShape);
-      chevGeo.rotateX(-Math.PI / 2);
-      chevGeo.rotateY(Math.PI);
-
-      for (let i = 0; i < 3; i++) {
-        const cMat = new THREE.MeshBasicMaterial({
-          color: 0xfacc15,
-          transparent: true,
-          opacity: isGhost ? 0.65 : 0.92,
-          side: THREE.DoubleSide,
-        });
-        const cMesh = new THREE.Mesh(chevGeo, cMat);
-        cMesh.position.set(0, H + 0.015, -0.64 + i * 0.64);
-        root.add(cMesh);
-        chevrons.push(cMesh);
-      }
-
-      return {
-        type,
-        owner,
-        shrouded: false,
-        spanCols: spec.spanCols,
-        spanRows: spec.spanRows,
-        root,
-        chevrons,
-      };
-    }
-
-    if (type === 'jumppad') {
-      const baseH = H * 0.62;
-      const baseMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(W, baseH, D),
-        new THREE.MeshStandardMaterial({
-          color: 0x1e293b,
-          roughness: 0.6,
-          transparent: isGhost,
-          opacity: isGhost ? 0.55 : 1,
-        })
-      );
-      baseMesh.position.y = baseH * 0.5;
-      root.add(baseMesh);
-
-      const topPlate = new THREE.Group();
-      const topSlab = new THREE.Mesh(
-        new THREE.BoxGeometry(W * 0.92, H * 0.38, D * 0.92),
-        new THREE.MeshStandardMaterial({
-          color: 0x0ea5e9,
-          emissive: 0x38bdf8,
-          emissiveIntensity: 0.55,
-          roughness: 0.25,
-          transparent: isGhost,
-          opacity: isGhost ? 0.68 : 1,
-        })
-      );
-      topSlab.position.y = baseH + H * 0.19;
-      topPlate.add(topSlab);
-
-      const upCone = new THREE.Mesh(
-        new THREE.ConeGeometry(0.36, 0.56, 16),
-        new THREE.MeshBasicMaterial({
-          color: 0x7dd3fc,
-          transparent: true,
-          opacity: isGhost ? 0.55 : 0.85,
-        })
-      );
-      upCone.position.y = H + 0.42;
-      topPlate.add(upCone);
-
-      root.add(topPlate);
-      return {
-        type,
-        owner,
-        shrouded: false,
-        spanCols: spec.spanCols,
-        spanRows: spec.spanRows,
-        root,
-        topPlate,
-      };
-    }
-
-    const spikeCoreMat = new THREE.MeshStandardMaterial({
-      color: 0xdc2626,
-      emissive: 0xef4444,
-      emissiveIntensity: 0.4,
-      roughness: 0.38,
-      transparent: isGhost,
-      opacity: isGhost ? 0.6 : 1,
-    });
-    const cubeGeo = new THREE.BoxGeometry(W, H, D);
-    const cube = new THREE.Mesh(cubeGeo, spikeCoreMat);
-    cube.position.y = H * 0.5;
-    root.add(cube);
-
-    const roofConeMat = new THREE.MeshStandardMaterial({
-      color: 0xfca5a5,
-      emissive: 0xf87171,
-      emissiveIntensity: 0.35,
-      roughness: 0.25,
-      transparent: isGhost,
-      opacity: isGhost ? 0.6 : 1,
-    });
-    const coneGeo = new THREE.ConeGeometry(0.24, 0.44, 4);
-    for (const [ox, oz] of [
-      [-0.52, -0.52],
-      [0.52, -0.52],
-      [-0.52, 0.52],
-      [0.52, 0.52],
-    ]) {
-      const c = new THREE.Mesh(coneGeo, roofConeMat);
-      c.position.set(ox, H + 0.2, oz);
-      root.add(c);
-    }
-
-    const crackWire = new THREE.LineSegments(
-      new THREE.EdgesGeometry(cubeGeo),
-      new THREE.LineBasicMaterial({
-        color: 0xfef08a,
-        transparent: true,
-        opacity: 0.95,
-      })
-    );
-    crackWire.position.y = H * 0.5;
-    crackWire.visible = false;
-    root.add(crackWire);
-
-    const darkEdges = new THREE.LineSegments(
-      new THREE.EdgesGeometry(cubeGeo),
-      new THREE.LineBasicMaterial({ color: 0x7f1d1d })
-    );
-    darkEdges.position.y = H * 0.5;
-    root.add(darkEdges);
-
+    const parts = buildDetailedFacilityModel(type, owner, isGhost, shrouded);
     return {
       type,
       owner,
-      shrouded: false,
+      shrouded,
       spanCols: spec.spanCols,
       spanRows: spec.spanRows,
-      root,
-      spikeCoreMat,
-      crackWire,
+      ...parts,
     };
   }
 

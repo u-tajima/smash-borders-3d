@@ -32,7 +32,8 @@ import {
 } from './constants';
 import {
   getFacilitySvg,
-  getUnitSvg,
+  getHeroBannerUrl,
+  getUnitAvatarHtml,
   getUnknownFacilitySvg,
   ICONS,
 } from './icons';
@@ -1391,15 +1392,19 @@ class SmashBordersGame {
       tabBodyHtml = `
         <div class="lobby-panel">
           <div class="deck-summary-strip">
-            <div class="dss-units">
-              ${this.playerSquad
-                .map(
-                  (ut) =>
-                    `<div class="dss-unit-icon" title="${UNIT_SPECS[ut].name}">${getUnitSvg(ut)}</div>`
-                )
-                .join('')}
+            <img class="hero-banner-bg" src="${getHeroBannerUrl()}" alt="SMASH BORDERS ARENA" />
+            <div class="hero-banner-scrim"></div>
+            <div class="hero-banner-content">
+              <div class="dss-units">
+                ${this.playerSquad
+                  .map(
+                    (ut) =>
+                      `<div class="dss-unit-icon" title="${UNIT_SPECS[ut].name}">${getUnitAvatarHtml(ut)}</div>`
+                  )
+                  .join('')}
+              </div>
+              <div class="dss-map">${activeMap.name}</div>
             </div>
-            <div class="dss-map">${activeMap.name}</div>
           </div>
 
           <div class="stage-list">
@@ -1419,7 +1424,9 @@ class SmashBordersGame {
                     <div class="stage-meta-row">
                       <span class="stars-row">${stars}</span>
                       <span class="enemy-mini-icons">
-                        ${st.enemySquad.map((eu) => getUnitSvg(eu)).join('')}
+                        ${st.enemySquad
+                          .map((eu) => `<span class="enemy-mini-avatar">${getUnitAvatarHtml(eu)}</span>`)
+                          .join('')}
                       </span>
                     </div>
                   </div>
@@ -1561,7 +1568,7 @@ class SmashBordersGame {
                     aria-label="編成枠${sIdx + 1} ${UNIT_SPECS[ut].name}"
                   >
                     <span class="deck-slot-idx">SLOT ${sIdx + 1}</span>
-                    ${getUnitSvg(ut)}
+                    <div class="deck-slot-avatar">${getUnitAvatarHtml(ut)}</div>
                     <span class="deck-slot-name">${UNIT_SPECS[ut].name}</span>
                   </button>
                 `
@@ -1579,7 +1586,7 @@ class SmashBordersGame {
                   data-unit="${ut}"
                   aria-label="${sp.name}を編成"
                 >
-                  <div style="color:var(--p1);display:flex;">${getUnitSvg(ut)}</div>
+                  <div class="roster-avatar">${getUnitAvatarHtml(ut)}</div>
                   <div class="roster-name">${sp.name}</div>
                   <div class="roster-role">${sp.roleLabel}</div>
                 </button>
@@ -1588,11 +1595,16 @@ class SmashBordersGame {
           </div>
 
           <div class="unit-Inspect-card">
-            <div class="uic-head">
-              <span class="uic-name">${uSpec.name}</span>
-              <span class="uic-role">${uSpec.roleLabel}</span>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <div class="inspect-avatar">${getUnitAvatarHtml(this.inspectedUnitType)}</div>
+              <div style="flex:1;min-width:0;">
+                <div class="uic-head">
+                  <span class="uic-name">${uSpec.name}</span>
+                  <span class="uic-role">${uSpec.roleLabel}</span>
+                </div>
+                <p class="uic-desc" style="margin-top:3px;">${uSpec.detailDesc}</p>
+              </div>
             </div>
-            <p class="uic-desc">${uSpec.detailDesc}</p>
             <div class="stat-row">
               <div class="stat-box">
                 <div class="stat-val">${uSpec.maxHp}</div>
@@ -1722,7 +1734,7 @@ class SmashBordersGame {
                     data-slot="${sIdx}"
                   >
                     <span class="deck-slot-idx">P${p} SLOT ${sIdx + 1}</span>
-                    ${getUnitSvg(ut)}
+                    <div class="deck-slot-avatar">${getUnitAvatarHtml(ut)}</div>
                     <span class="deck-slot-name">${UNIT_SPECS[ut].name}</span>
                   </button>
                 `
@@ -1735,7 +1747,7 @@ class SmashBordersGame {
               const sp = UNIT_SPECS[ut];
               return `
                 <button class="roster-btn" data-act="local-unit" data-unit="${ut}">
-                  <div style="color:${p === 1 ? 'var(--p1)' : 'var(--p2)'};display:flex;">${getUnitSvg(ut)}</div>
+                  <div class="roster-avatar" style="border-color:${p === 1 ? 'var(--p1)' : 'var(--p2)'};">${getUnitAvatarHtml(ut)}</div>
                   <div class="roster-name">${sp.name}</div>
                   <div class="roster-role">${sp.roleLabel}</div>
                 </button>
@@ -2124,7 +2136,7 @@ class SmashBordersGame {
         >
           <div class="map2d-unit-badge">
             <div class="map2d-unit-dir" style="transform: rotate(${unitDeg}deg);"></div>
-            ${getUnitSvg(u.type)}
+            <div class="map2d-unit-avatar-clip">${getUnitAvatarHtml(u.type)}</div>
             ${onRoof ? `<span class="map2d-elev-tag">屋上</span>` : ''}
           </div>
           <div class="map2d-unit-hp">
@@ -2249,7 +2261,7 @@ class SmashBordersGame {
                             ${lockedOut ? 'disabled' : ''}
                             aria-label="${UNIT_SPECS[u.type].name}を選択"
                           >
-                            <div style="color:${TEAM_COLORS[this.activePlayer].hex};display:flex;">${getUnitSvg(u.type)}</div>
+                            <div class="unit-pill-avatar" style="color:${TEAM_COLORS[this.activePlayer].hex};">${getUnitAvatarHtml(u.type)}</div>
                             <span class="up-lbl">${UNIT_SPECS[u.type].name.slice(0, 5)}</span>
                           </button>
                         `;
