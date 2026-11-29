@@ -883,9 +883,15 @@ input {
   left: 0;
   right: 0;
   top: 50%;
-  height: 2px;
-  background: rgba(148, 163, 184, 0.45);
-  z-index: 2;
+  height: 2.5px;
+  background: linear-gradient(
+    90deg,
+    rgba(253, 224, 71, 0.25) 0%,
+    rgba(253, 224, 71, 0.92) 50%,
+    rgba(253, 224, 71, 0.25) 100%
+  );
+  box-shadow: 0 0 10px rgba(253, 224, 71, 0.65);
+  z-index: 4;
   pointer-events: none;
 }
 
@@ -953,7 +959,7 @@ input {
 
 .map2d-cell-btn {
   position: relative;
-  border: 1px solid rgba(51, 65, 85, 0.45);
+  border: 1px solid rgba(71, 85, 105, 0.42);
   background: transparent;
   cursor: pointer;
   display: flex;
@@ -962,12 +968,25 @@ input {
   padding: 0;
 }
 
-.map2d-cell-btn.even {
-  background: rgba(15, 23, 42, 0.25);
+.map2d-cell-btn.ally-half.in-vision {
+  background: rgba(14, 116, 144, 0.14);
+}
+
+.map2d-cell-btn.ally-half.in-vision.even {
+  background: rgba(8, 145, 178, 0.22);
+}
+
+.map2d-cell-btn.enemy-half.in-vision {
+  background: rgba(154, 52, 18, 0.14);
+}
+
+.map2d-cell-btn.enemy-half.in-vision.even {
+  background: rgba(194, 65, 12, 0.22);
 }
 
 .map2d-cell-btn.fogged {
-  background: rgba(3, 7, 16, 0.64);
+  background: rgba(2, 6, 18, 0.72);
+  border-color: rgba(30, 41, 59, 0.52);
 }
 
 .map2d-cell-btn.fogged::after {
@@ -976,10 +995,10 @@ input {
   inset: 0;
   background: repeating-linear-gradient(
     -45deg,
-    rgba(15, 23, 42, 0.28),
-    rgba(15, 23, 42, 0.28) 4px,
-    rgba(30, 41, 59, 0.42) 4px,
-    rgba(30, 41, 59, 0.42) 8px
+    rgba(15, 23, 42, 0.34),
+    rgba(15, 23, 42, 0.34) 4px,
+    rgba(30, 41, 59, 0.48) 4px,
+    rgba(30, 41, 59, 0.48) 8px
   );
   pointer-events: none;
 }
@@ -1081,36 +1100,71 @@ input {
   width: 100%;
   height: 100%;
   border-radius: 7px;
-  background: rgba(30, 41, 59, 0.92);
-  border: 1.5px solid rgba(148, 163, 184, 0.48);
+  background: rgba(30, 41, 59, 0.94);
+  border: 1.5px solid rgba(148, 163, 184, 0.55);
   display: flex;
   align-items: center;
   justify-content: center;
   position: relative;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.map2d-fac-inner.fac-block {
+  border-color: rgba(226, 232, 240, 0.8);
+  background: rgba(51, 65, 85, 0.94);
+}
+
+.map2d-fac-inner.fac-tower {
+  border-color: rgba(56, 189, 248, 0.92);
+  background: rgba(12, 45, 72, 0.95);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.35);
+}
+
+.map2d-fac-inner.fac-bumper {
+  border-color: rgba(0, 255, 163, 0.9);
+  background: rgba(6, 78, 59, 0.72);
+}
+
+.map2d-fac-inner.fac-accel {
+  border-color: rgba(250, 204, 21, 0.92);
+  background: rgba(66, 32, 6, 0.82);
+}
+
+.map2d-fac-inner.fac-jumppad {
+  border-color: rgba(56, 189, 248, 0.92);
+  background: rgba(7, 89, 133, 0.75);
+}
+
+.map2d-fac-inner.fac-spike {
+  border-color: rgba(239, 68, 68, 0.92);
+  background: rgba(127, 29, 29, 0.78);
+}
+
+.map2d-fac-inner.fac-springtrap {
+  border-color: rgba(244, 63, 94, 0.92);
+  background: rgba(136, 19, 55, 0.72);
 }
 
 .map2d-fac-inner.hq.p1 {
   border-color: var(--p1);
-  background: rgba(8, 51, 68, 0.88);
+  background: rgba(8, 51, 68, 0.94);
+  box-shadow: 0 0 12px rgba(34, 211, 238, 0.45);
 }
 
 .map2d-fac-inner.hq.p2 {
   border-color: var(--p2);
-  background: rgba(67, 20, 7, 0.88);
-}
-
-.map2d-fac-inner.climbable {
-  border-color: rgba(56, 189, 248, 0.72);
+  background: rgba(67, 20, 7, 0.94);
+  box-shadow: 0 0 12px rgba(251, 146, 60, 0.45);
 }
 
 .map2d-fac-inner.unknown {
-  background: rgba(15, 23, 42, 0.92);
+  background: rgba(15, 23, 42, 0.94);
   border: none;
 }
 
 .map2d-fac-inner svg {
-  width: 80%;
-  height: 80%;
+  width: 86%;
+  height: 86%;
 }
 
 .map2d-hq-hp {
@@ -1142,30 +1196,54 @@ input {
 }
 
 .map2d-unit-badge {
-  width: 80%;
-  height: 80%;
+  width: 86%;
+  height: 86%;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   position: relative;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
 }
 
 .map2d-unit.p1 .map2d-unit-badge {
   color: var(--p1);
-  background: rgba(8, 51, 68, 0.9);
-  border: 2px solid var(--p1);
+  background: rgba(8, 51, 68, 0.94);
+  border: 2.2px solid var(--p1);
 }
 
 .map2d-unit.p2 .map2d-unit-badge {
   color: var(--p2);
-  background: rgba(67, 20, 7, 0.9);
-  border: 2px solid var(--p2);
+  background: rgba(67, 20, 7, 0.94);
+  border: 2.2px solid var(--p2);
 }
 
 .map2d-unit.selected .map2d-unit-badge {
   border-color: var(--gold);
-  box-shadow: 0 0 12px rgba(253, 224, 71, 0.85);
+  box-shadow: 0 0 14px rgba(253, 224, 71, 0.95);
+}
+
+.map2d-role-pip {
+  position: absolute;
+  left: -2px;
+  bottom: -1px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid #0f172a;
+}
+
+.map2d-unit.role-tank .map2d-role-pip {
+  background: #f59e0b;
+}
+.map2d-unit.role-power .map2d-role-pip {
+  background: #ef4444;
+}
+.map2d-unit.role-sniper .map2d-role-pip {
+  background: #10b981;
+}
+.map2d-unit.role-tricker .map2d-role-pip {
+  background: #38bdf8;
 }
 
 .map2d-unit-badge svg {
@@ -1175,7 +1253,7 @@ input {
 
 .map2d-unit-dir {
   position: absolute;
-  inset: -4px;
+  inset: -5px;
   pointer-events: none;
   transition: transform 0.14s ease-out;
 }
@@ -1183,14 +1261,15 @@ input {
 .map2d-unit-dir::before {
   content: '';
   position: absolute;
-  top: -3px;
+  top: -4px;
   left: 50%;
   transform: translateX(-50%);
   width: 0;
   height: 0;
-  border-left: 4px solid transparent;
-  border-right: 4px solid transparent;
-  border-bottom: 6px solid #fef08a;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-bottom: 8px solid #fde047;
+  filter: drop-shadow(0 0 3px rgba(2, 6, 23, 0.95));
 }
 
 .handoff-backdrop {

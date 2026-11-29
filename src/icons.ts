@@ -39,15 +39,16 @@ export const ICONS = {
 export function getUnknownFacilitySvg(is2x2: boolean): string {
   if (is2x2) {
     return `<svg viewBox="0 0 64 64" fill="none">
-      <rect x="6" y="6" width="52" height="52" rx="6" fill="rgba(30,41,59,0.9)" stroke="#64748b" stroke-width="2.2" stroke-dasharray="5 3"/>
-      <path d="M25 24.5a7.5 7.5 0 1 1 11.2 6.5c-2.3 1.4-3.7 2.8-3.7 5.5v1.5" stroke="#cbd5e1" stroke-width="3.4" stroke-linecap="round"/>
-      <circle cx="32.5" cy="45.5" r="2.4" fill="#cbd5e1"/>
+      <rect x="4" y="4" width="56" height="56" rx="8" fill="#0f1c36" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="6 3"/>
+      <rect x="10" y="10" width="44" height="44" rx="5" fill="rgba(56,189,248,0.1)" stroke="rgba(125,211,252,0.35)" stroke-width="1.2"/>
+      <path d="M24.5 24.5a7.5 7.5 0 1 1 11.4 6.5c-2.3 1.4-3.7 2.8-3.7 5.5v1.5" stroke="#e0f2fe" stroke-width="4" stroke-linecap="round"/>
+      <circle cx="32.2" cy="46" r="2.8" fill="#38bdf8"/>
     </svg>`;
   }
   return `<svg viewBox="0 0 44 44" fill="none">
-    <rect x="6" y="6" width="32" height="32" rx="4" fill="rgba(30,41,59,0.9)" stroke="#64748b" stroke-width="2" stroke-dasharray="4 3"/>
-    <path d="M17.5 17a5 5 0 1 1 7.4 4.3c-1.5 1-2.4 1.9-2.4 3.7v1" stroke="#cbd5e1" stroke-width="2.6" stroke-linecap="round"/>
-    <circle cx="22.5" cy="31.5" r="1.8" fill="#cbd5e1"/>
+    <rect x="4" y="4" width="36" height="36" rx="6" fill="#0f1c36" stroke="#38bdf8" stroke-width="2" stroke-dasharray="4 3"/>
+    <path d="M17.2 17a5 5 0 1 1 7.6 4.3c-1.5 1-2.4 1.9-2.4 3.7v1" stroke="#e0f2fe" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="22.4" cy="31.8" r="2.1" fill="#38bdf8"/>
   </svg>`;
 }
 
@@ -80,49 +81,55 @@ export function getFacilitySvg(type: FacilityType): string {
   switch (type) {
     case 'hq':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="7" y="12" width="30" height="24" rx="3" fill="#1e293b" stroke="#fde047" stroke-width="2.2"/>
-        <circle cx="22" cy="24" r="6.5" fill="#fde047"/>
-        <path d="M15 12V7h14v5" stroke="#fde047" stroke-width="2"/>
+        <rect x="5" y="5" width="34" height="34" rx="5" fill="#172554" stroke="#fde047" stroke-width="2.4"/>
+        <rect x="8" y="8" width="6" height="6" rx="1.5" fill="#fde047"/>
+        <rect x="30" y="8" width="6" height="6" rx="1.5" fill="#fde047"/>
+        <rect x="8" y="30" width="6" height="6" rx="1.5" fill="#fde047"/>
+        <rect x="30" y="30" width="6" height="6" rx="1.5" fill="#fde047"/>
+        <circle cx="22" cy="22" r="9.5" stroke="#38bdf8" stroke-width="2.2" fill="rgba(56,189,248,0.18)"/>
+        <polygon points="22,14.5 29.5,22 22,29.5 14.5,22" fill="#fde047"/>
       </svg>`;
     case 'block':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="6" y="8" width="32" height="28" rx="3" fill="#334155" stroke="#94a3b8" stroke-width="2"/>
-        <line x1="22" y1="8" x2="22" y2="36" stroke="#64748b" stroke-width="1.3"/>
-        <line x1="6" y1="22" x2="38" y2="22" stroke="#64748b" stroke-width="1.3"/>
-        <path d="M15 28h5v-5h5v-5h4" stroke="#38bdf8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="5" y="5" width="34" height="34" rx="4" fill="#475569" stroke="#e2e8f0" stroke-width="2.2"/>
+        <circle cx="22" cy="22" r="10.5" stroke="#fde047" stroke-width="1.8" fill="rgba(15,23,42,0.35)"/>
+        <path d="M18 16v12M26 16v12M18 22h8" stroke="#fef08a" stroke-width="2.6" stroke-linecap="round"/>
       </svg>`;
     case 'tower':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="10" y="9" width="24" height="26" rx="3" fill="#1e3a5f" stroke="#38bdf8" stroke-width="2"/>
-        <rect x="13" y="12" width="18" height="6" rx="1.5" fill="rgba(56,189,248,0.32)"/>
-        <path d="M15 30h4v-4h4v-4h5" stroke="#7dd3fc" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="6" y="6" width="32" height="32" rx="4" fill="#0c2d48" stroke="#38bdf8" stroke-width="2.4"/>
+        <circle cx="22" cy="22" r="10" stroke="#7dd3fc" stroke-width="2" fill="rgba(56,189,248,0.16)"/>
+        <circle cx="22" cy="22" r="3.2" fill="#34d399"/>
+        <path d="M22 9v6M22 29v6M9 22h6M29 22h6" stroke="#34d399" stroke-width="2.4" stroke-linecap="round"/>
       </svg>`;
     case 'bumper':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="9" y="8" width="26" height="28" rx="2" fill="#27272a" stroke="#52525b" stroke-width="1.6"/>
-        <rect x="9" y="8" width="26" height="7" rx="1" fill="#00ffa3"/>
-        <path d="M16 26l6-6 6 6" stroke="#00ffa3" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="6" y="8" width="32" height="29" rx="4" fill="#1e293b" stroke="#64748b" stroke-width="1.8"/>
+        <rect x="5" y="6" width="34" height="9" rx="3" fill="#00ffa3" stroke="#ecfdf5" stroke-width="1.2"/>
+        <path d="M14 27l8-7 8 7" stroke="#00ffa3" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M16 33l6-5 6 5" stroke="#6ee7b7" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     case 'springtrap':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="7" y="7" width="30" height="30" rx="4" fill="rgba(244,63,94,0.22)" stroke="#f43f5e" stroke-width="2" stroke-dasharray="4 2"/>
-        <path d="M15 31h14M16 27l12-3M16 23l12-3" stroke="#fda4af" stroke-width="2" stroke-linecap="round"/>
-        <path d="M22 19V10m-5 5l5-5 5 5" stroke="#f43f5e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="5" y="5" width="34" height="34" rx="5" fill="rgba(159,18,57,0.45)" stroke="#f43f5e" stroke-width="2.2" stroke-dasharray="5 2.5"/>
+        <path d="M13 33h18M14 28.5l16-3M14 24l16-3" stroke="#e2e8f0" stroke-width="2.4" stroke-linecap="round"/>
+        <path d="M22 20V9m-6 6l6-6 6 6" stroke="#fef08a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     case 'accel':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="8" y="8" width="28" height="28" rx="3" fill="rgba(250,204,21,0.14)" stroke="#facc15" stroke-width="1.8"/>
-        <path d="M15 29l7-6 7 6M15 21l7-6 7 6" stroke="#facc15" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="6" y="5" width="32" height="34" rx="4" fill="#0f172a" stroke="#facc15" stroke-width="2.2"/>
+        <path d="M13 32l9-6.5 9 6.5M13 24l9-6.5 9 6.5M13 16l9-6.5 9 6.5" stroke="#fde047" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     case 'jumppad':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="9" y="24" width="26" height="11" rx="2" fill="rgba(56,189,248,0.28)" stroke="#38bdf8" stroke-width="1.8"/>
-        <path d="M22 23V9m-5 5l5-5 5 5" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="22" cy="22" r="16" fill="rgba(2,132,199,0.42)" stroke="#38bdf8" stroke-width="2.4"/>
+        <circle cx="22" cy="22" r="10.5" stroke="#bae6fd" stroke-width="1.6" stroke-dasharray="3 2"/>
+        <path d="M15 26l7-7 7 7M15 19l7-7 7 7" stroke="#f0f9ff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     case 'spike':
       return `<svg viewBox="0 0 44 44" fill="none">
-        <rect x="10" y="13" width="24" height="22" rx="2" fill="rgba(239,68,68,0.38)" stroke="#ef4444" stroke-width="2"/>
-        <path d="M16 13l3-6 3 6m4 0l3-6 3 6" stroke="#fca5a5" stroke-width="1.8" stroke-linejoin="round"/>
+        <polygon points="22,4 26,13 36,8 31,18 40,22 31,26 36,36 26,31 22,40 18,31 8,36 13,26 4,22 13,18 8,8 18,13" fill="#dc2626" stroke="#fca5a5" stroke-width="1.8" stroke-linejoin="round"/>
+        <circle cx="22" cy="22" r="5.5" fill="#fef08a" stroke="#7f1d1d" stroke-width="1.6"/>
       </svg>`;
   }
 }

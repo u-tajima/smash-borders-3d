@@ -2436,7 +2436,7 @@ class SmashBordersGame {
             : '';
         facHtmlList.push(`
           <div class="map2d-fac" style="left:${leftPct}%;top:${topPct}%;width:${wPct}%;height:${hPct}%;">
-            <div class="map2d-fac-inner ${f.type === 'hq' ? `hq p${f.owner}` : ''} ${f.climbable ? 'climbable' : ''} ${f.type === 'springtrap' ? 'springtrap' : ''}">
+            <div class="map2d-fac-inner fac-${f.type} ${f.type === 'hq' ? `hq p${f.owner}` : ''} ${f.climbable ? 'climbable' : ''}">
               <div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;${rotStyle}">
                 ${getFacilitySvg(f.type)}
               </div>
@@ -2462,12 +2462,13 @@ class SmashBordersGame {
 
       unitHtmlList.push(`
         <div
-          class="map2d-unit p${u.owner} ${isSelected ? 'selected' : ''}"
+          class="map2d-unit p${u.owner} role-${u.type} ${isSelected ? 'selected' : ''}"
           style="left:${(dc / GRID.cols) * 100}%;top:${(dr / GRID.rows) * 100}%;"
         >
           <div class="map2d-unit-badge">
             <div class="map2d-unit-dir" style="transform: rotate(${unitDeg}deg);"></div>
             <div class="map2d-unit-avatar-clip">${getUnitAvatarHtml(u.type)}</div>
+            <span class="map2d-role-pip"></span>
             ${onRoof ? `<span class="map2d-elev-tag">屋上</span>` : ''}
           </div>
           <div class="map2d-unit-hp">
@@ -2526,9 +2527,10 @@ class SmashBordersGame {
             : `移動可能マス ${col},${row} (青丸)`;
         }
 
+        const halfClass = dr < GRID.halfRows ? 'enemy-half' : 'ally-half';
         cellBtns.push(`
           <button
-            class="map2d-cell-btn ${(col + row) % 2 === 0 ? 'even' : ''} ${inVision ? '' : 'fogged'} ${owClass}"
+            class="map2d-cell-btn ${halfClass} ${(col + row) % 2 === 0 ? 'even' : ''} ${inVision ? 'in-vision' : 'fogged'} ${owClass}"
             data-map-col="${col}"
             data-map-row="${row}"
             aria-label="${labelDesc}"

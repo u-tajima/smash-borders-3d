@@ -40,6 +40,8 @@ interface UnitVisual {
   selectRing: THREE.Mesh;
   targetRing: THREE.Mesh;
   sniperBoxGroup?: THREE.Group;
+  accentPart?: THREE.Object3D;
+  weaponPart?: THREE.Object3D;
 }
 
 interface FacilityVisual {
@@ -56,7 +58,7 @@ interface FacilityVisual {
   bumperFrontMat?: THREE.MeshStandardMaterial;
   hqCoreOrb?: THREE.Mesh;
   hqRing?: THREE.Mesh;
-  shroudBeacon?: THREE.Mesh;
+  shroudBeacon?: THREE.Object3D;
 }
 
 interface ActiveVfx {
@@ -181,14 +183,14 @@ export class Scene3D {
   }
 
   private setupLights(): void {
-    const hemi = new THREE.HemisphereLight(0xe0f2fe, 0x334155, 1.35);
+    const hemi = new THREE.HemisphereLight(0xf0f9ff, 0x334155, 1.55);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfffbeb, 1.55);
-    sun.position.set(16, 32, 18);
+    const sun = new THREE.DirectionalLight(0xfffbeb, 1.75);
+    sun.position.set(16, 34, 18);
     this.scene.add(sun);
 
-    const rim = new THREE.DirectionalLight(0x38bdf8, 0.65);
+    const rim = new THREE.DirectionalLight(0x38bdf8, 0.82);
     rim.position.set(-18, 16, -16);
     this.scene.add(rim);
   }
@@ -339,15 +341,25 @@ export class Scene3D {
     this.scene.add(slab);
 
     const baseTileGeo = new THREE.PlaneGeometry(cs, cs);
-    const evenMat = new THREE.MeshStandardMaterial({
-      map: getArenaTileTexture(true),
-      roughness: 0.78,
-      metalness: 0.14,
+    const p1EvenMat = new THREE.MeshStandardMaterial({
+      map: getArenaTileTexture(true, 'p1'),
+      roughness: 0.72,
+      metalness: 0.16,
     });
-    const oddMat = new THREE.MeshStandardMaterial({
-      map: getArenaTileTexture(false),
-      roughness: 0.78,
-      metalness: 0.14,
+    const p1OddMat = new THREE.MeshStandardMaterial({
+      map: getArenaTileTexture(false, 'p1'),
+      roughness: 0.72,
+      metalness: 0.16,
+    });
+    const p2EvenMat = new THREE.MeshStandardMaterial({
+      map: getArenaTileTexture(true, 'p2'),
+      roughness: 0.72,
+      metalness: 0.16,
+    });
+    const p2OddMat = new THREE.MeshStandardMaterial({
+      map: getArenaTileTexture(false, 'p2'),
+      roughness: 0.72,
+      metalness: 0.16,
     });
     const overlayGeo = new THREE.PlaneGeometry(cs * 0.94, cs * 0.94);
 
@@ -355,10 +367,16 @@ export class Scene3D {
       this.cellOverlays[c] = [];
       for (let r = 0; r < GRID.rows; r++) {
         const pos = cellToWorld(c, r);
-        const tile = new THREE.Mesh(
-          baseTileGeo,
-          (c + r) % 2 === 0 ? evenMat : oddMat
-        );
+        const isP1Half = r >= GRID.halfRows;
+        const isEven = (c + r) % 2 === 0;
+        const tileMat = isP1Half
+          ? isEven
+            ? p1EvenMat
+            : p1OddMat
+          : isEven
+          ? p2EvenMat
+          : p2OddMat;
+        const tile = new THREE.Mesh(baseTileGeo, tileMat);
         tile.rotation.x = -Math.PI / 2;
         tile.position.set(pos.x, 0.004, pos.z);
         this.scene.add(tile);
@@ -405,11 +423,11 @@ export class Scene3D {
     this.scene.add(gridLines);
 
     this.centerBorderLine = new THREE.Mesh(
-      new THREE.PlaneGeometry(W, 0.12),
+      new THREE.PlaneGeometry(W, 0.18),
       new THREE.MeshBasicMaterial({
-        color: 0x94a3b8,
+        color: 0xfde047,
         transparent: true,
-        opacity: 0.6,
+        opacity: 0.82,
       })
     );
     this.centerBorderLine.rotation.x = -Math.PI / 2;
@@ -1003,6 +1021,8 @@ export class Scene3D {
       selectRing,
       targetRing,
       sniperBoxGroup,
+      accentPart: rig.accentPart,
+      weaponPart: rig.weaponPart,
     };
   }
 
@@ -1543,6 +1563,17 @@ export class Scene3D {
       vis.root.position.set(drawX, drawY, drawZ);
       vis.bodyGroup.rotation.y = drawYaw;
       vis.followGroup.rotation.y = drawYaw;
+
+      // Subtle heroic idle breathing & wing/scarf motion (keeps characters alive in 3D!)
+      const phaseSeed = (u.col * 1.7 + u.row * 2.3) % 6.28;
+      if (!u.flying) {
+        vis.bodyGroup.position.y = Math.sin(this.elapsed * 3.4 + phaseSeed) * 0.028;
+      } else {
+        vis.bodyGroup.position.y = 0;
+      }
+      if (vis.accentPart) {
+        vis.accentPart.rotation.x = Math.sin(this.elapsed * 4.5 + phaseSeed) * 0.06;
+      }
 
       if (u.type === 'sniper' && vis.sniperBoxGroup) {
         const len = this.computeClippedSniperLength(drawX, drawZ, drawYaw);
