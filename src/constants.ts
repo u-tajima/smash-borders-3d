@@ -83,9 +83,9 @@ export const PHYSICS = {
 };
 
 export const AIM_RANGE = {
-  min: 0.28,
-  max: 1.28,
-  default: 0.85,
+  min: 0.36,
+  max: 1.15,
+  default: 0.84,
 };
 
 export const TEAM_COLORS = {
@@ -120,10 +120,10 @@ export const UNIT_SPECS: Record<UnitType, UnitSpec> = {
     isAnchor: true,
     maxHp: 1900,
     smashDamage: 170,
-    smashHorizontalSpeed: 16.0,
-    smashUpwardVy: 6.5,
+    smashHorizontalSpeed: 11.8,
+    smashUpwardVy: 6.1,
     smashFanHalfAngle: (46 * Math.PI) / 180,
-    followDamage: 165,
+    followDamage: 70,
     restitution: 0.42,
   },
   power: {
@@ -142,11 +142,11 @@ export const UNIT_SPECS: Record<UnitType, UnitSpec> = {
     isAnchor: false,
     maxHp: 1400,
     smashDamage: 225,
-    smashHorizontalSpeed: 23.0,
-    smashUpwardVy: 8.2,
+    smashHorizontalSpeed: 12.6,
+    smashUpwardVy: 6.8,
     smashFanHalfAngle: (52 * Math.PI) / 180,
-    followDamage: 190,
-    restitution: 0.58,
+    followDamage: 85,
+    restitution: 0.54,
   },
   sniper: {
     type: 'sniper',
@@ -164,11 +164,11 @@ export const UNIT_SPECS: Record<UnitType, UnitSpec> = {
     isAnchor: false,
     maxHp: 950,
     smashDamage: 185,
-    smashHorizontalSpeed: 19.5,
-    smashUpwardVy: 7.4,
+    smashHorizontalSpeed: 12.8,
+    smashUpwardVy: 6.4,
     smashFanHalfAngle: (34 * Math.PI) / 180,
-    followDamage: 220,
-    restitution: 0.58,
+    followDamage: 90,
+    restitution: 0.54,
   },
   tricker: {
     type: 'tricker',
@@ -186,11 +186,11 @@ export const UNIT_SPECS: Record<UnitType, UnitSpec> = {
     isAnchor: false,
     maxHp: 900,
     smashDamage: 155,
-    smashHorizontalSpeed: 15.5,
-    smashUpwardVy: 18.2,
+    smashHorizontalSpeed: 8.6,
+    smashUpwardVy: 10.6,
     smashFanHalfAngle: (62 * Math.PI) / 180,
-    followDamage: 260,
-    restitution: 0.65,
+    followDamage: 95,
+    restitution: 0.56,
   },
 };
 

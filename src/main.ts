@@ -8,6 +8,7 @@ import {
 } from './achievements';
 import {
   chooseCpuAction,
+  CpuTurnPlan,
   decodeDefenseCode,
   encodeDefenseCode,
   generateRankedOpponent,
@@ -150,6 +151,12 @@ class SmashBordersGame {
   private attackableHq: FacilityState | null = null;
   private visionCells: Set<string> = new Set();
   private cpuThinkTimer = -1;
+  private cpuStage: 'idle' | 'think' | 'move_done' | 'telegraph_attack' | 'end_wait' =
+    'idle';
+  private cpuPendingPlan: CpuTurnPlan | null = null;
+  private cpuHighlightCell: { col: number; row: number } | null = null;
+  private cpuTargetCells: Set<string> = new Set();
+  private cpuActionCaption = '';
 
   // State B: Fullscreen 3D TPS Smash Screen
   private smashTarget: SmashTarget | null = null;
@@ -244,6 +251,11 @@ class SmashBordersGame {
     this.phase = 'lobby';
     this.isMatchmaking = false;
     this.cpuThinkTimer = -1;
+    this.cpuStage = 'idle';
+    this.cpuPendingPlan = null;
+    this.cpuHighlightCell = null;
+    this.cpuTargetCells.clear();
+    this.cpuActionCaption = '';
     this.selectedUnitId = null;
     this.smashTarget = null;
     this.turnCtx = null;
@@ -310,6 +322,11 @@ class SmashBordersGame {
     this.settleGlides = [];
     this.settleTimer = -1;
     this.cpuThinkTimer = -1;
+    this.cpuStage = 'idle';
+    this.cpuPendingPlan = null;
+    this.cpuHighlightCell = null;
+    this.cpuTargetCells.clear();
+    this.cpuActionCaption = '';
     this.turnCtx = null;
     this.matchStats = this.freshMatchStats();
 
@@ -499,10 +516,21 @@ class SmashBordersGame {
       this.reachableCells = [];
       this.attackableEnemies = [];
       this.attackableHq = null;
-      this.cpuThinkTimer = 0.55;
+      this.cpuStage = 'think';
+      this.cpuPendingPlan = null;
+      this.cpuHighlightCell = null;
+      this.cpuTargetCells.clear();
+      this.cpuActionCaption = `${this.rivalLabel} のターン — 敵部隊が展開中...`;
+      this.cpuThinkTimer = 0.85;
       this.renderUI();
       return;
     }
+
+    this.cpuStage = 'idle';
+    this.cpuPendingPlan = null;
+    this.cpuHighlightCell = null;
+    this.cpuTargetCells.clear();
+    this.cpuActionCaption = '';
 
     const firstUnit = this.units.find((u) => u.alive && u.owner === player);
     if (firstUnit) {
@@ -730,12 +758,146 @@ class SmashBordersGame {
   }
 
   // ===========================================================================
-  // CPU 2-AP Turn Execution (Story Mode & Online Mode)
+  // CPU 2-AP Turn Execution (Readable Step-by-Step Choreography)
   // ===========================================================================
   private executeCpuStep(): void {
-    if (this.apRemaining <= 0) {
+    // Stage 4: Clean end-of-turn pause before handing control back to P1
+    if (this.cpuStage === 'end_wait') {
+      this.cpuStage = 'idle';
+      this.cpuPendingPlan = null;
+      this.cpuHighlightCell = null;
+      this.cpuTargetCells.clear();
+      this.cpuActionCaption = '';
       this.matchStats.turnsPlayed += 1;
       this.beginTurnFor(1);
+      return;
+    }
+
+    // Stage 2: After moving, telegraph the upcoming attack clearly on the 2D map!
+    if (this.cpuStage === 'move_done' && this.cpuPendingPlan) {
+      const plan = this.cpuPendingPlan;
+      const cpuUnit = this.units.find((u) => u.id === plan.unitId && u.alive);
+      if (!cpuUnit || !plan.attackTarget) {
+        this.cpuPendingPlan = null;
+        this.cpuStage = this.apRemaining > 0 ? 'think' : 'end_wait';
+        this.cpuThinkTimer = 0.75;
+        this.renderUI();
+        return;
+      }
+
+      this.cpuTargetCells.clear();
+      const atk = plan.attackTarget;
+      const attackerName = UNIT_SPECS[cpuUnit.type].name;
+      if (atk.kind === 'hq') {
+        const hq = this.facilities.find((f) => f.id === atk.facilityId);
+        if (hq) {
+          for (const hc of getFacilityCells(hq)) {
+            this.cpuTargetCells.add(`${hc.col},${hc.row}`);
+          }
+        }
+        this.cpuActionCaption = `${this.rivalLabel}: 敵${attackerName} が本丸を狙っている!!`;
+      } else {
+        const targetUnit = this.units.find((u) => u.id === atk.unitId && u.alive);
+        if (targetUnit) {
+          this.cpuTargetCells.add(`${targetUnit.col},${targetUnit.row}`);
+          this.cpuActionCaption = `${this.rivalLabel}: 敵${attackerName} → 味方${UNIT_SPECS[targetUnit.type].name} へ攻撃!!`;
+        } else {
+          this.cpuActionCaption = `${this.rivalLabel}: 敵${attackerName} が攻撃態勢!!`;
+        }
+      }
+
+      this.cpuStage = 'telegraph_attack';
+      this.cpuThinkTimer = 0.95;
+      this.renderUI();
+      return;
+    }
+
+    // Stage 3: Execute the telegraphed Smash / Snipe -> Fullscreen 3D Physics!
+    if (this.cpuStage === 'telegraph_attack' && this.cpuPendingPlan) {
+      const plan = this.cpuPendingPlan;
+      this.cpuPendingPlan = null;
+      this.cpuHighlightCell = null;
+      this.cpuTargetCells.clear();
+      this.cpuStage = 'idle';
+
+      const cpuUnit = this.units.find((u) => u.id === plan.unitId && u.alive);
+      if (!cpuUnit || !plan.attackTarget) {
+        this.matchStats.turnsPlayed += 1;
+        this.beginTurnFor(1);
+        return;
+      }
+
+      this.selectedUnitId = cpuUnit.id;
+      this.smashTarget = plan.attackTarget;
+      this.physicsEndsTurn = true;
+      this.physicsAccum = 0;
+      this.physicsBannerLabel = `${this.rivalLabel} アタック!`;
+      for (const u of this.units) {
+        u.panelCooldowns = {};
+        u.facilityTriggerCounts = {};
+        u.unitHitCooldowns = {};
+        u.wallHitCooldown = 0;
+        u.groundBounceCooldown = 0;
+        u.slamBounceBoost = false;
+        u.hasImpactedOnce = false;
+        u.postImpactDecayScale = 1.0;
+        u.postImpactBounceBonus = 0;
+      }
+      this.turnCtx = {
+        activePlayer: 2,
+        attackerId: cpuUnit.id,
+        combo: 0,
+        turnElapsed: 0,
+        followUpsThisTurn: 0,
+      };
+
+      let initEvents: PhysicsEvent[] = [];
+      const cpuAtk = plan.attackTarget;
+      if (cpuAtk.kind === 'hq') {
+        const hq = this.facilities.find((f) => f.id === cpuAtk.facilityId);
+        if (hq) {
+          initEvents = this.physics.initiateDirectHqSmash(
+            cpuUnit,
+            hq,
+            plan.timing,
+            this.turnCtx
+          );
+        }
+      } else {
+        const targetEnemy = this.units.find(
+          (u) => u.id === cpuAtk.unitId && u.alive
+        );
+        if (targetEnemy) {
+          initEvents = this.physics.initiateSmash(
+            cpuUnit,
+            targetEnemy,
+            plan.aimYaw,
+            plan.aimRangeRatio,
+            plan.timing,
+            this.turnCtx,
+            this.units,
+            this.facilities,
+            false
+          );
+        }
+      }
+
+      this.phase = 'physics';
+      this.scene3d.updateSmashAimVisuals(null);
+      this.scene3d.setOverviewMode(1, false);
+      this.handlePhysicsEvents(initEvents);
+      this.renderUI();
+      return;
+    }
+
+    // Stage 1 ('think'): Pick next CPU AP action and perform its movement with readable pause!
+    if (this.apRemaining <= 0) {
+      this.cpuStage = 'end_wait';
+      this.cpuHighlightCell = null;
+      this.cpuTargetCells.clear();
+      this.cpuActionCaption = `${this.rivalLabel} 行動終了`;
+      this.cpuThinkTimer = 0.6;
+      this.renderUI();
       return;
     }
 
@@ -748,18 +910,24 @@ class SmashBordersGame {
       true
     );
     if (!plan) {
-      this.matchStats.turnsPlayed += 1;
-      this.beginTurnFor(1);
+      this.cpuStage = 'end_wait';
+      this.cpuHighlightCell = null;
+      this.cpuTargetCells.clear();
+      this.cpuActionCaption = `${this.rivalLabel} 待機`;
+      this.cpuThinkTimer = 0.6;
+      this.renderUI();
       return;
     }
 
     const cpuUnit = this.units.find((u) => u.id === plan.unitId && u.alive);
     if (!cpuUnit) {
-      this.matchStats.turnsPlayed += 1;
-      this.beginTurnFor(1);
+      this.cpuStage = 'end_wait';
+      this.cpuThinkTimer = 0.5;
       return;
     }
 
+    const prevCol = cpuUnit.col;
+    const prevRow = cpuUnit.row;
     const destRc: ReachableCell = {
       col: plan.destCol,
       row: plan.destRow,
@@ -778,81 +946,47 @@ class SmashBordersGame {
     );
     if (interrupted) {
       // 3D Physics is now playing P1's trap/Overwatch hit on CPU!
+      this.cpuPendingPlan = null;
+      this.cpuHighlightCell = null;
+      this.cpuTargetCells.clear();
+      this.cpuStage = 'idle';
       return;
     }
 
-    if (!plan.attackTarget) {
-      // Pure positioning/scouting AP spent: take 2nd AP if available!
-      if (this.apRemaining > 0) {
-        this.cpuThinkTimer = 0.45;
-        this.renderUI();
-      } else {
-        this.matchStats.turnsPlayed += 1;
-        this.beginTurnFor(1);
-      }
-      return;
-    }
+    const viewer = this.getViewerPlayer();
+    const isNowVisible = isEnemyUnitVisible(cpuUnit, viewer, this.visionCells);
+    const didMove = prevCol !== cpuUnit.col || prevRow !== cpuUnit.row;
+    this.cpuHighlightCell = isNowVisible
+      ? { col: cpuUnit.col, row: cpuUnit.row }
+      : null;
+    this.cpuTargetCells.clear();
 
-    // CPU launches a Smash / Snipe -> Fullscreen 3D Physics View!
-    this.selectedUnitId = cpuUnit.id;
-    this.smashTarget = plan.attackTarget;
-    this.physicsEndsTurn = true;
-    this.physicsAccum = 0;
-    this.physicsBannerLabel = `${this.rivalLabel} アタック!`;
-    for (const u of this.units) {
-      u.panelCooldowns = {};
-      u.facilityTriggerCounts = {};
-      u.unitHitCooldowns = {};
-      u.wallHitCooldown = 0;
-      u.groundBounceCooldown = 0;
-      u.slamBounceBoost = false;
-      u.hasImpactedOnce = false;
-      u.postImpactDecayScale = 1.0;
-      u.postImpactBounceBonus = 0;
-    }
-    this.turnCtx = {
-      activePlayer: 2,
-      attackerId: cpuUnit.id,
-      combo: 0,
-      turnElapsed: 0,
-      followUpsThisTurn: 0,
-    };
-
-    let initEvents: PhysicsEvent[] = [];
-    const cpuAtk = plan.attackTarget;
-    if (cpuAtk.kind === 'hq') {
-      const hq = this.facilities.find((f) => f.id === cpuAtk.facilityId);
-      if (hq) {
-        initEvents = this.physics.initiateDirectHqSmash(
-          cpuUnit,
-          hq,
-          plan.timing,
-          this.turnCtx
-        );
-      }
+    if (isNowVisible) {
+      const uName = UNIT_SPECS[cpuUnit.type].name;
+      this.cpuActionCaption = didMove
+        ? `${this.rivalLabel}: 敵${uName} が移動!`
+        : `${this.rivalLabel}: 敵${uName} が照準を合わせた!`;
     } else {
-      const targetEnemy = this.units.find(
-        (u) => u.id === cpuAtk.unitId && u.alive
-      );
-      if (targetEnemy) {
-        initEvents = this.physics.initiateSmash(
-          cpuUnit,
-          targetEnemy,
-          plan.aimYaw,
-          plan.aimRangeRatio,
-          plan.timing,
-          this.turnCtx,
-          this.units,
-          this.facilities,
-          false
-        );
-      }
+      this.cpuActionCaption = `${this.rivalLabel}: 霧の奥で敵部隊が移動中...`;
     }
 
-    this.phase = 'physics';
-    this.scene3d.updateSmashAimVisuals(null);
-    this.scene3d.setOverviewMode(1, false);
-    this.handlePhysicsEvents(initEvents);
+    if (plan.attackTarget) {
+      this.cpuPendingPlan = plan;
+      this.cpuStage = 'move_done';
+      this.cpuThinkTimer = 0.85;
+      this.renderUI();
+      return;
+    }
+
+    // Pure positioning / scouting AP spent: pause cleanly before 2nd AP or P1's turn!
+    this.cpuPendingPlan = null;
+    if (this.apRemaining > 0) {
+      this.cpuStage = 'think';
+      this.cpuThinkTimer = 0.95;
+    } else {
+      this.cpuStage = 'end_wait';
+      this.cpuThinkTimer = 0.8;
+    }
     this.renderUI();
   }
 
@@ -1290,8 +1424,8 @@ class SmashBordersGame {
       return;
     }
 
-    // Ensure at least 0.72s of 3D impact showcase even on direct HQ hits or 1-hit KOs
-    if (stepped && allSettled && this.turnCtx.turnElapsed >= 0.72) {
+    // Ensure at least 0.95s of 3D impact showcase even on direct HQ hits or 1-hit KOs
+    if (stepped && allSettled && this.turnCtx.turnElapsed >= 0.95) {
       this.settleGlides = this.physics.settleFlyingUnitsToGrid(
         this.units,
         this.facilities,
@@ -1406,11 +1540,15 @@ class SmashBordersGame {
 
       if (this.isCpuMatch() && this.activePlayer === 2) {
         if (this.apRemaining > 0) {
-          this.cpuThinkTimer = 0.55;
+          this.cpuStage = 'think';
+          this.cpuActionCaption = `${this.rivalLabel} 次の行動を検討中...`;
+          this.cpuThinkTimer = 0.95;
           this.renderUI();
         } else {
-          this.matchStats.turnsPlayed += 1;
-          this.beginTurnFor(1);
+          this.cpuStage = 'end_wait';
+          this.cpuActionCaption = `${this.rivalLabel} 行動終了`;
+          this.cpuThinkTimer = 0.7;
+          this.renderUI();
         }
         return;
       }
@@ -2515,9 +2653,18 @@ class SmashBordersGame {
 
         let markerHtml = '';
         let labelDesc = `マップマス ${col},${row}`;
-        if (isRed) {
+        const isCpuTarget = this.cpuTargetCells.has(key);
+        const isCpuMoved =
+          this.cpuHighlightCell !== null &&
+          this.cpuHighlightCell.col === col &&
+          this.cpuHighlightCell.row === row;
+
+        if (isRed || isCpuTarget) {
           markerHtml = `<div class="map-red-circle"></div>`;
           labelDesc = `攻撃対象マス ${col},${row} (赤丸)`;
+        } else if (isCpuMoved) {
+          markerHtml = `<div class="map-cpu-move-ring"></div>`;
+          labelDesc = `敵移動先マス ${col},${row}`;
         } else if (blue) {
           markerHtml = `<div class="map-blue-circle ${blue.isClimb ? 'climb' : ''}">${
             blue.isClimb ? ICONS.climb : ''
@@ -2557,7 +2704,7 @@ class SmashBordersGame {
     const hintMsg = this.statusNotice
       ? this.statusNotice
       : isCpuThinking
-      ? `${this.rivalLabel} 思考中...`
+      ? this.cpuActionCaption || `${this.rivalLabel} 思考中...`
       : redTargetKeys.size > 0
       ? '赤丸タップで3Dスマッシュ! 側面・背面ならFLANK +30%'
       : this.apRemaining > 0

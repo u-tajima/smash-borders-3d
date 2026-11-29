@@ -51,7 +51,7 @@ export function worldToLocalXZ(
 }
 
 export function getComboMultiplier(combo: number): number {
-  return 1 + Math.max(0, combo - 1) * 0.25;
+  return 1 + Math.min(Math.max(0, combo - 1), 5) * 0.08;
 }
 
 export function getFacilityCells(f: {
@@ -841,6 +841,7 @@ export function getAttackableTargets(
 export interface TurnPhysicsContext {
   activePlayer: PlayerId; // The team dealing knockback / chaining links during this physics run
   attackerId: string;
+  primaryTargetId?: string; // Attacked unit (secondary/chained units only take light bonus chip damage!)
   combo: number;
   turnElapsed: number;
   followUpsThisTurn: number;
@@ -866,8 +867,8 @@ export class PhysicsWorld {
     const dirX = Math.sin(trap.yaw);
     const dirZ = Math.cos(trap.yaw);
 
-    const hSpeed = mover.isAnchor ? 5.2 : 20.5 * mover.knockbackResist;
-    const upVy = mover.isAnchor ? 3.2 : 11.8;
+    const hSpeed = mover.isAnchor ? 4.2 : 13.8 * mover.knockbackResist;
+    const upVy = mover.isAnchor ? 2.6 : 8.8;
 
     mover.flying = true;
     mover.vx = dirX * hSpeed;
@@ -880,8 +881,9 @@ export class PhysicsWorld {
     mover.postImpactBounceBonus = 0;
     mover.panelCooldowns[`fac_${trap.id}`] = 0.55;
 
+    ctx.primaryTargetId = mover.id;
     ctx.combo = 1;
-    const dmg = mover.isAnchor ? 60 : 120;
+    const dmg = mover.isAnchor ? 40 : 75;
     this.applyDamage(mover, dmg, allFacilities, events, ctx, {
       kind: 'spring_trap',
       label: mover.isAnchor ? 'ARMOR GUARD!' : 'SPRING TRAP!!',
@@ -926,9 +928,9 @@ export class PhysicsWorld {
       });
     }
 
-    const baseSpeed = watcher.type === 'sniper' ? 18.5 : 20.0;
-    const hSpeed = mover.isAnchor ? 4.8 : baseSpeed * mover.knockbackResist;
-    const upVy = mover.isAnchor ? 2.6 : 7.8;
+    const baseSpeed = watcher.type === 'sniper' ? 12.8 : 14.0;
+    const hSpeed = mover.isAnchor ? 4.0 : baseSpeed * mover.knockbackResist;
+    const upVy = mover.isAnchor ? 2.4 : 6.4;
 
     mover.flying = true;
     mover.vx = dirX * hSpeed;
@@ -940,8 +942,9 @@ export class PhysicsWorld {
     mover.postImpactDecayScale = 1.0;
     mover.postImpactBounceBonus = 0;
 
+    ctx.primaryTargetId = mover.id;
     ctx.combo = 1;
-    const rawDmg = watcher.type === 'sniper' ? 155 : 175;
+    const rawDmg = watcher.type === 'sniper' ? 115 : 130;
     const dmg = mover.isAnchor ? Math.round(rawDmg * 0.5) : rawDmg;
     this.applyDamage(mover, dmg, allFacilities, events, ctx, {
       kind: watcher.type === 'sniper' ? 'overwatch_snipe' : 'overwatch_counter',
@@ -1055,6 +1058,7 @@ export class PhysicsWorld {
       targetEnemy.unitHitCooldowns = {};
     }
 
+    ctx.primaryTargetId = targetEnemy.id;
     ctx.combo = 1;
     const highGroundBonus = attacker.y > 1.0 && attacker.isRanged ? 1.12 : 1.0;
     const flankDmgMult = flanked ? 1.3 : 1.0;
@@ -1242,7 +1246,7 @@ export class PhysicsWorld {
               u.groundBounceCooldown = 0.14;
               ctx.combo += 1;
               const mult = getComboMultiplier(ctx.combo);
-              const bounceBase = hadSlam ? 95 : 38;
+              const bounceBase = hadSlam ? 46 : 18;
               const dmg = Math.round(bounceBase * mult);
               this.applyDamage(u, dmg, facilities, events, ctx, {
                 kind: 'ground_bounce',
@@ -1309,7 +1313,7 @@ export class PhysicsWorld {
           if (u.wallHitCooldown <= 0 && speedAfter > 2.2) {
             u.wallHitCooldown = 0.14;
             ctx.combo += 1;
-            const dmg = Math.round(45 * getComboMultiplier(ctx.combo));
+            const dmg = Math.round(24 * getComboMultiplier(ctx.combo));
             this.applyDamage(u, dmg, facilities, events, ctx, {
               kind: 'wall',
               label: u.y > 0.8 ? 'AIR WALL' : 'WALL',
@@ -1494,13 +1498,13 @@ export class PhysicsWorld {
 
         const fwdX = Math.sin(f.yaw);
         const fwdZ = Math.cos(f.yaw);
-        const spd = u.isAnchor ? 8.5 : 21.0;
+        const spd = u.isAnchor ? 6.5 : 14.2;
         u.vx = fwdX * spd;
         u.vz = fwdZ * spd;
-        u.vy = u.isAnchor ? 4.5 : 11.5;
+        u.vy = u.isAnchor ? 3.8 : 8.8;
 
         ctx.combo += 1;
-        const dmg = Math.round(95 * getComboMultiplier(ctx.combo));
+        const dmg = Math.round(55 * getComboMultiplier(ctx.combo));
         this.applyDamage(u, dmg, allFacilities, events, ctx, {
           kind: 'spring_trap',
           label: 'SPRING TRAP!',
@@ -1536,17 +1540,17 @@ export class PhysicsWorld {
         const align = (u.vx * fwdX + u.vz * fwdZ) / hs;
 
         if (align >= -0.18) {
-          const boostBase = u.isAnchor ? 13.5 : 23.0;
-          const targetSpeed = clamp(Math.max(hs * 1.48, boostBase), boostBase, 32.0);
+          const boostBase = u.isAnchor ? 9.5 : 15.8;
+          const targetSpeed = clamp(Math.max(hs * 1.32, boostBase), boostBase, 21.0);
           const blendX = (u.vx / hs) * 0.18 + fwdX * 0.82;
           const blendZ = (u.vz / hs) * 0.18 + fwdZ * 0.82;
           const bLen = Math.hypot(blendX, blendZ) || 1;
           u.vx = (blendX / bLen) * targetSpeed;
           u.vz = (blendZ / bLen) * targetSpeed;
-          u.vy = Math.max(u.vy, u.isAnchor ? 3.8 : 6.4);
+          u.vy = Math.max(u.vy, u.isAnchor ? 3.2 : 5.4);
 
           ctx.combo += 1;
-          const dmg = Math.round(35 * getComboMultiplier(ctx.combo));
+          const dmg = Math.round(18 * getComboMultiplier(ctx.combo));
           this.applyDamage(u, dmg, allFacilities, events, ctx, {
             kind: 'accel',
             label: 'BOOST',
@@ -1586,9 +1590,9 @@ export class PhysicsWorld {
         u.facilityTriggerCounts[cdKey] = trigCount + 1;
         f.animTimer = 0.4;
         u.y = Math.max(u.y, f.height);
-        u.vy = u.isAnchor ? 11.5 : 18.2;
+        u.vy = u.isAnchor ? 9.5 : 14.8;
         const hs = Math.hypot(u.vx, u.vz);
-        const minH = u.isAnchor ? 5.0 : 8.5;
+        const minH = u.isAnchor ? 4.2 : 6.8;
         if (hs < minH) {
           const nx = hs > 0.15 ? u.vx / hs : Math.sin(f.yaw);
           const nz = hs > 0.15 ? u.vz / hs : Math.cos(f.yaw);
@@ -1596,7 +1600,7 @@ export class PhysicsWorld {
           u.vz = nz * minH;
         }
         ctx.combo += 1;
-        const dmg = Math.round(40 * getComboMultiplier(ctx.combo));
+        const dmg = Math.round(20 * getComboMultiplier(ctx.combo));
         this.applyDamage(u, dmg, allFacilities, events, ctx, {
           kind: 'jumppad',
           label: 'JUMP',
@@ -1667,7 +1671,7 @@ export class PhysicsWorld {
         ) {
           u.groundBounceCooldown = 0.14;
           ctx.combo += 1;
-          const dmg = Math.round(45 * getComboMultiplier(ctx.combo));
+          const dmg = Math.round(22 * getComboMultiplier(ctx.combo));
           this.applyDamage(u, dmg, allFacilities, events, ctx, {
             kind: 'roof_bounce',
             label: 'ROOF BOUNCE',
@@ -1762,20 +1766,20 @@ export class PhysicsWorld {
       if (faceDot > 0.65) {
         const tangX = u.vx - vn * nx;
         const tangZ = u.vz - vn * nz;
-        const baseRebound = u.isAnchor ? 12.5 : 21.0;
+        const baseRebound = u.isAnchor ? 9.5 : 14.8;
         const outNormalSpd =
           trigCount < 3
-            ? Math.max(Math.abs(vn) * 1.65, baseRebound)
+            ? Math.max(Math.abs(vn) * 1.38, baseRebound)
             : Math.abs(vn) * 0.85;
-        u.vx = tangX * 1.04 + nx * outNormalSpd;
-        u.vz = tangZ * 1.04 + nz * outNormalSpd;
-        if (u.y > 0.15) u.vy = Math.max(u.vy, 2.8);
+        u.vx = tangX * 1.02 + nx * outNormalSpd;
+        u.vz = tangZ * 1.02 + nz * outNormalSpd;
+        if (u.y > 0.15) u.vy = Math.max(u.vy, 2.4);
 
         if (!u.panelCooldowns[cdKey] && trigCount < 3) {
           u.panelCooldowns[cdKey] = 0.14;
           u.facilityTriggerCounts[cdKey] = trigCount + 1;
           ctx.combo += 1;
-          const dmg = Math.round(70 * getComboMultiplier(ctx.combo));
+          const dmg = Math.round(42 * getComboMultiplier(ctx.combo));
           this.applyDamage(u, dmg, allFacilities, events, ctx, {
             kind: 'bumper_front',
             label: 'HYPER REBOUND',
@@ -1806,7 +1810,7 @@ export class PhysicsWorld {
         if (!u.panelCooldowns[cdKey] && Math.hypot(u.vx, u.vz) > 2.2) {
           u.panelCooldowns[cdKey] = 0.14;
           ctx.combo += 1;
-          const dmg = Math.round(45 * getComboMultiplier(ctx.combo));
+          const dmg = Math.round(24 * getComboMultiplier(ctx.combo));
           this.applyDamage(u, dmg, allFacilities, events, ctx, {
             kind: 'block_bounce',
             label: 'WALL',
@@ -1827,7 +1831,7 @@ export class PhysicsWorld {
         if (!u.panelCooldowns[cdKey] && Math.hypot(u.vx, u.vz) > 2.2) {
           u.panelCooldowns[cdKey] = 0.14;
           ctx.combo += 1;
-          const dmg = Math.round(50 * getComboMultiplier(ctx.combo));
+          const dmg = Math.round(26 * getComboMultiplier(ctx.combo));
           this.applyDamage(u, dmg, allFacilities, events, ctx, {
             kind: 'block_bounce',
             label: u.y > 0.8 ? 'AIR REFLECT' : 'BUILDING HIT',
@@ -1870,8 +1874,8 @@ export class PhysicsWorld {
 
     ctx.combo += 1;
     const mult = getComboMultiplier(ctx.combo);
-    const unitDmg = Math.round(95 * mult);
-    const hqCrashDmg = Math.round(560 * mult);
+    const unitDmg = Math.round(45 * mult);
+    const hqCrashDmg = Math.round(340 * mult);
 
     hq.durability = Math.max(0, hq.durability - hqCrashDmg);
 
@@ -1922,7 +1926,7 @@ export class PhysicsWorld {
     f.durability -= 1;
 
     ctx.combo += 1;
-    const dmg = Math.round(160 * getComboMultiplier(ctx.combo));
+    const dmg = Math.round(90 * getComboMultiplier(ctx.combo));
     this.applyDamage(u, dmg, allFacilities, events, ctx, {
       kind: 'spike_hit',
       label: 'SPIKE',
@@ -1954,11 +1958,11 @@ export class PhysicsWorld {
           if (target.owner !== ctx.activePlayer) {
             target.flying = true;
             ctx.combo += 1;
-            const blastDmg = Math.round(240 * getComboMultiplier(ctx.combo));
-            const kb = 18.0 * target.knockbackResist;
+            const blastDmg = Math.round(85 * getComboMultiplier(ctx.combo));
+            const kb = 12.0 * target.knockbackResist;
             target.vx = bnx * kb;
             target.vz = bnz * kb;
-            target.vy = Math.max(target.vy, 11.5 * (target.isAnchor ? 0.45 : 1));
+            target.vy = Math.max(target.vy, 8.2 * (target.isAnchor ? 0.45 : 1));
             this.applyDamage(target, blastDmg, allFacilities, events, ctx, {
               kind: 'spike_explode',
               label: 'BLAST',
@@ -1966,7 +1970,7 @@ export class PhysicsWorld {
               spikeKo: true,
             });
           } else {
-            const allyBlast = Math.min(70, Math.max(0, target.hp - 1));
+            const allyBlast = Math.min(30, Math.max(0, target.hp - 1));
             if (allyBlast > 0) target.hp -= allyBlast;
           }
         }
@@ -2250,13 +2254,13 @@ export class PhysicsWorld {
             ally.lungeDirX = nx;
             ally.lungeDirZ = nz;
 
-            const baseSpd = ally.type === 'power' ? 22.0 : 17.5;
+            const baseSpd = ally.type === 'power' ? 14.8 : 12.2;
             const launchSpd = baseSpd * enemy.knockbackResist;
             enemy.vx = nx * launchSpd;
             enemy.vz = nz * launchSpd;
             enemy.vy = Math.max(
               enemy.vy,
-              (ally.type === 'power' ? 8.0 : 6.5) * (enemy.isAnchor ? 0.5 : 1)
+              (ally.type === 'power' ? 6.2 : 5.4) * (enemy.isAnchor ? 0.5 : 1)
             );
 
             const dmg = Math.round(
@@ -2296,10 +2300,10 @@ export class PhysicsWorld {
 
             const fwdX = Math.sin(ally.yaw);
             const fwdZ = Math.cos(ally.yaw);
-            const boost = 14.0 * enemy.knockbackResist;
-            enemy.vx = enemy.vx * 0.65 + fwdX * boost;
-            enemy.vz = enemy.vz * 0.65 + fwdZ * boost;
-            enemy.vy = Math.max(enemy.vy + 3.8, 5.8 * (enemy.isAnchor ? 0.5 : 1));
+            const boost = 10.5 * enemy.knockbackResist;
+            enemy.vx = enemy.vx * 0.6 + fwdX * boost;
+            enemy.vz = enemy.vz * 0.6 + fwdZ * boost;
+            enemy.vy = Math.max(enemy.vy + 2.8, 4.8 * (enemy.isAnchor ? 0.5 : 1));
 
             const dmg = Math.round(
               UNIT_SPECS.sniper.followDamage * getComboMultiplier(ctx.combo)
@@ -2333,10 +2337,10 @@ export class PhysicsWorld {
               ctx
             );
             const hs = Math.hypot(enemy.vx, enemy.vz);
-            const slamHoriz = Math.max(hs * 1.18, 10.5 * enemy.knockbackResist);
+            const slamHoriz = Math.max(hs * 1.05, 8.2 * enemy.knockbackResist);
             enemy.vx = nx * slamHoriz;
             enemy.vz = nz * slamHoriz;
-            enemy.vy = -24.0;
+            enemy.vy = -19.0;
             enemy.slamBounceBoost = true;
 
             const dmg = Math.round(
@@ -2380,12 +2384,12 @@ export class PhysicsWorld {
             ally.lungeDirX = nx;
             ally.lungeDirZ = nz;
 
-            const liftHoriz = 15.0 * enemy.knockbackResist;
+            const liftHoriz = 10.5 * enemy.knockbackResist;
             enemy.vx = nx * liftHoriz;
             enemy.vz = nz * liftHoriz;
-            enemy.vy = enemy.isAnchor ? 8.5 : 16.8;
+            enemy.vy = enemy.isAnchor ? 6.8 : 13.0;
 
-            const dmg = Math.round(180 * getComboMultiplier(ctx.combo));
+            const dmg = Math.round(85 * getComboMultiplier(ctx.combo));
             this.applyDamage(enemy, dmg, facilities, events, ctx, {
               kind: 'follow_tricker',
               sourcePos: { x: ally.x, y: ally.y + 0.7, z: ally.z },
@@ -2461,7 +2465,7 @@ export class PhysicsWorld {
                 a.unitHitCooldowns[b.id] = 0.22;
                 b.unitHitCooldowns[a.id] = 0.22;
                 ctx.combo += 1;
-                const dmg = Math.round(95 * getComboMultiplier(ctx.combo));
+                const dmg = Math.round(28 * getComboMultiplier(ctx.combo));
                 this.applyDamage(b, dmg, facilities, events, ctx, {
                   kind: 'enemy_chain',
                   label: 'CRASH',
@@ -2539,7 +2543,7 @@ export class PhysicsWorld {
         stationaryTeammate.lungeDirX = -nx;
         stationaryTeammate.lungeDirZ = -nz;
 
-        const braceDmg = Math.round(45 * getComboMultiplier(ctx.combo));
+        const braceDmg = Math.round(20 * getComboMultiplier(ctx.combo));
         this.applyDamage(stationaryTeammate, braceDmg, facilities, events, ctx, {
           kind: 'anchor_stop',
           label: 'ANCHOR STOP!',
@@ -2570,24 +2574,24 @@ export class PhysicsWorld {
     stationaryTeammate.wallHitCooldown = 0;
     stationaryTeammate.groundBounceCooldown = 0;
     const launchSpd =
-      Math.max(moverSpeed * 0.92, 16.0) * stationaryTeammate.knockbackResist;
+      Math.max(moverSpeed * 0.75, 10.8) * stationaryTeammate.knockbackResist;
     stationaryTeammate.vx = nx * launchSpd;
     stationaryTeammate.vz = nz * launchSpd;
-    stationaryTeammate.vy = Math.max(mover.vy * 0.55, 6.8);
+    stationaryTeammate.vy = Math.max(mover.vy * 0.45, 5.2);
 
     const dot = mover.vx * nx + mover.vz * nz;
     const tangX = mover.vx - dot * nx;
     const tangZ = mover.vz - dot * nz;
-    mover.vx = tangX * 0.9 - nx * Math.max(moverSpeed * 0.32, 4.5);
-    mover.vz = tangZ * 0.9 - nz * Math.max(moverSpeed * 0.32, 4.5);
+    mover.vx = tangX * 0.85 - nx * Math.max(moverSpeed * 0.28, 3.6);
+    mover.vz = tangZ * 0.85 - nz * Math.max(moverSpeed * 0.28, 3.6);
 
     mover.unitHitCooldowns[stationaryTeammate.id] = 0.25;
     stationaryTeammate.unitHitCooldowns[mover.id] = 0.25;
 
     ctx.combo += 1;
     const mult = getComboMultiplier(ctx.combo);
-    const dmgTarget = Math.round(130 * mult);
-    const dmgMover = Math.round(55 * mult);
+    const dmgTarget = Math.round(32 * mult);
+    const dmgMover = Math.round(24 * mult);
 
     this.applyDamage(stationaryTeammate, dmgTarget, facilities, events, ctx, {
       kind: 'enemy_chain',
@@ -2623,7 +2627,14 @@ export class PhysicsWorld {
     }
   ): void {
     if (!target.alive) return;
-    target.hp = Math.max(0, target.hp - damage);
+    // Secondary / bystander units (not the primary attacked target) only take light bonus chip damage!
+    const isSecondaryUnit =
+      Boolean(ctx.primaryTargetId) && target.id !== ctx.primaryTargetId;
+    const finalDamage = isSecondaryUnit
+      ? Math.min(Math.max(15, Math.round(damage * 0.35)), 40)
+      : damage;
+
+    target.hp = Math.max(0, target.hp - finalDamage);
     const pos = meta.position ?? {
       x: target.x,
       y: target.y + target.height * 0.85,
@@ -2634,7 +2645,7 @@ export class PhysicsWorld {
       kind: meta.kind,
       position: pos,
       sourcePos: meta.sourcePos,
-      damage,
+      damage: finalDamage,
       combo: ctx.combo,
       label: meta.label,
       color: meta.color,
@@ -2660,12 +2671,12 @@ export class PhysicsWorld {
         spikeKo: Boolean(meta.spikeKo),
       });
 
-      // Squad Bail-Out sends a -350 Core Link Shockwave to that team's HQ!
+      // Squad Bail-Out sends a -220 Core Link Shockwave to that team's HQ!
       const ownerHq = allFacilities.find(
         (f) => f.type === 'hq' && f.owner === target.owner && f.durability > 0
       );
       if (ownerHq) {
-        const shockDmg = 350;
+        const shockDmg = 220;
         ownerHq.durability = Math.max(0, ownerHq.durability - shockDmg);
         ownerHq.animTimer = 0.35;
         events.push({

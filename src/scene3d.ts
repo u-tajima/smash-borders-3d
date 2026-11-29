@@ -1179,7 +1179,7 @@ export class Scene3D {
     this.fanBorderLine.visible = true;
     this.fanRangeArcLine.visible = true;
 
-    const fanRadius = GRID.cellSize * 5.0;
+    const fanRadius = GRID.cellSize * 4.2;
     const rangeNorm = Math.max(
       0.08,
       Math.min(1, (aimRangeRatio - AIM_RANGE.min) / (AIM_RANGE.max - AIM_RANGE.min))
