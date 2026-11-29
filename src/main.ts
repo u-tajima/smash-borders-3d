@@ -170,6 +170,7 @@ class SmashBordersGame {
   private aimIsFlank = false;
   private aimTriggerKind: TrajectoryTriggerKind = 'none';
   private aimTriggerLabel: string | null = null;
+  private smashDragMode: 'aim' | 'camera' = 'aim';
 
   // State C: Fullscreen 3D Physics & Chain (from Smash OR Trap/Overwatch Interrupt!)
   private turnCtx: TurnPhysicsContext | null = null;
@@ -197,6 +198,9 @@ class SmashBordersGame {
   // Pointer State for 3D Smash Screen
   private activePointers = new Map<number, { x: number; y: number }>();
   private dragPointerId: number | null = null;
+  private rightMouseOrbiting = false;
+  private lastTwoFingerCenter: { x: number; y: number } | null = null;
+  private lastPinchDist = 0;
   private pointerStartX = 0;
   private pointerStartY = 0;
 
@@ -1007,6 +1011,8 @@ class SmashBordersGame {
     this.aimIsFlank = false;
     this.aimTriggerKind = 'none';
     this.aimTriggerLabel = null;
+    this.smashDragMode = 'aim';
+    this.scene3d.resetTpsOrbit();
 
     if (target.kind === 'unit') {
       const enemy = this.units.find((u) => u.id === target.unitId);
@@ -1024,6 +1030,8 @@ class SmashBordersGame {
     if (this.phase !== 'smash_aim') return;
     this.phase = 'tactics';
     this.smashTarget = null;
+    this.smashDragMode = 'aim';
+    this.scene3d.resetTpsOrbit();
     this.scene3d.updateSmashAimVisuals(null);
     this.scene3d.cameraLocked = false;
     if (this.selectedUnitId) {
@@ -1133,7 +1141,8 @@ class SmashBordersGame {
       attackerPos,
       enemyPos,
       angles.aimYaw,
-      this.aimRangeRatio
+      this.aimRangeRatio,
+      traj.hitPoint
     );
     this.scene3d.updateSmashAimVisuals({
       attackerPos,
@@ -1221,6 +1230,8 @@ class SmashBordersGame {
     }
 
     this.phase = 'physics';
+    this.smashDragMode = 'aim';
+    this.scene3d.resetTpsOrbit();
     this.matchStats.currentTurnFollowUps = 0;
     this.scene3d.updateSmashAimVisuals(null);
     this.scene3d.cameraLocked = false;
@@ -1231,15 +1242,40 @@ class SmashBordersGame {
   }
 
   // ===========================================================================
-  // Canvas 2D Drag Input (State B: Left/Right Angle + Up/Down Forward/Backward Range)
+  // Canvas 2D Drag & Camera Orbit Input (State B: Aim OR 360° View Orbit!)
   // ===========================================================================
   private bindCanvasPointers(): void {
     const el = this.canvasWrap;
 
+    el.addEventListener('contextmenu', (e) => {
+      if (this.phase === 'smash_aim') e.preventDefault();
+    });
+
+    el.addEventListener(
+      'wheel',
+      (e: WheelEvent) => {
+        if (this.phase === 'smash_aim') {
+          e.preventDefault();
+          this.scene3d.zoomTpsBy(e.deltaY * 0.008);
+        }
+      },
+      { passive: false }
+    );
+
     el.addEventListener('pointerdown', (e: PointerEvent) => {
-      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      const isRightMouse = e.button === 2 && e.pointerType === 'mouse';
+      if (e.button !== 0 && !isRightMouse && e.pointerType === 'mouse') return;
+
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (isRightMouse && this.phase === 'smash_aim') {
+        this.rightMouseOrbiting = true;
+        this.dragPointerId = e.pointerId;
+        return;
+      }
+
       if (this.activePointers.size === 1) {
+        this.rightMouseOrbiting = false;
         this.dragPointerId = e.pointerId;
         this.pointerStartX = e.clientX;
         this.pointerStartY = e.clientY;
@@ -1247,19 +1283,50 @@ class SmashBordersGame {
           this.swipeStartRatio = this.aimOffsetRatio;
           this.swipeStartRange = this.aimRangeRatio;
         }
+      } else if (this.activePointers.size === 2 && this.phase === 'smash_aim') {
+        const pts = Array.from(this.activePointers.values());
+        this.lastTwoFingerCenter = {
+          x: (pts[0].x + pts[1].x) * 0.5,
+          y: (pts[0].y + pts[1].y) * 0.5,
+        };
+        this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       }
     });
 
     window.addEventListener('pointermove', (e: PointerEvent) => {
       const prev = this.activePointers.get(e.pointerId);
       if (!prev) return;
+      const dx = e.clientX - prev.x;
+      const dy = e.clientY - prev.y;
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      if (
-        this.phase === 'smash_aim' &&
-        this.activePointers.size === 1 &&
-        e.pointerId === this.dragPointerId
-      ) {
+      if (this.phase !== 'smash_aim') return;
+
+      // Two-finger touch drag/pinch: always orbit & zoom camera around the dotted trajectory!
+      if (this.activePointers.size === 2) {
+        const pts = Array.from(this.activePointers.values());
+        const cx = (pts[0].x + pts[1].x) * 0.5;
+        const cy = (pts[0].y + pts[1].y) * 0.5;
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (this.lastTwoFingerCenter) {
+          this.scene3d.orbitTpsBy(
+            (cx - this.lastTwoFingerCenter.x) * 1.15,
+            (cy - this.lastTwoFingerCenter.y) * 1.15
+          );
+        }
+        if (this.lastPinchDist > 10) {
+          this.scene3d.zoomTpsBy((this.lastPinchDist - dist) * 0.032);
+        }
+        this.lastTwoFingerCenter = { x: cx, y: cy };
+        this.lastPinchDist = dist;
+        return;
+      }
+
+      if (this.activePointers.size === 1 && e.pointerId === this.dragPointerId) {
+        if (this.rightMouseOrbiting || this.smashDragMode === 'camera') {
+          this.scene3d.orbitTpsBy(dx, dy);
+          return;
+        }
         const totalDx = e.clientX - this.pointerStartX;
         const totalDy = e.clientY - this.pointerStartY;
         const w = Math.max(260, window.innerWidth * 0.52);
@@ -1280,6 +1347,10 @@ class SmashBordersGame {
 
     const onUp = (e: PointerEvent) => {
       this.activePointers.delete(e.pointerId);
+      if (this.activePointers.size < 2) {
+        this.lastTwoFingerCenter = null;
+        this.lastPinchDist = 0;
+      }
       if (this.activePointers.size === 1) {
         const [remId, remPos] = Array.from(this.activePointers.entries())[0];
         this.dragPointerId = remId;
@@ -1289,6 +1360,7 @@ class SmashBordersGame {
         this.swipeStartRange = this.aimRangeRatio;
       } else if (this.activePointers.size === 0) {
         this.dragPointerId = null;
+        this.rightMouseOrbiting = false;
       }
     };
     window.addEventListener('pointerup', onUp);
@@ -2836,7 +2908,34 @@ class SmashBordersGame {
         ? `
           ${
             this.smashTarget?.kind === 'unit'
-              ? `<div class="smash-bottom-hint">ドラッグで左右(角度)・前後(飛距離)を調整</div>`
+              ? `
+                <div class="smash-left-controls">
+                  <div class="smash-mode-row">
+                    <div class="smash-mode-toggle" role="group" aria-label="操作切替">
+                      <button
+                        class="smt-btn ${this.smashDragMode === 'aim' ? 'active-aim' : ''}"
+                        id="btn-mode-aim"
+                      >軌道</button>
+                      <button
+                        class="smt-btn ${this.smashDragMode === 'camera' ? 'active-cam' : ''}"
+                        id="btn-mode-camera"
+                      >${ICONS.rotateRight}<span>視点回転</span></button>
+                    </div>
+                    <button
+                      class="icon-btn smt-reset-btn"
+                      id="btn-reset-tps-cam"
+                      aria-label="視点を元に戻す"
+                    >${ICONS.cameraReset}</button>
+                  </div>
+                  <div class="smash-bottom-hint">
+                    ${
+                      this.smashDragMode === 'camera'
+                        ? 'ドラッグで視界360°回転（点線固定）'
+                        : 'ドラッグで角度・飛距離調整'
+                    }
+                  </div>
+                </div>
+              `
               : ''
           }
           <div class="smash-right-hud">
@@ -2934,6 +3033,23 @@ class SmashBordersGame {
     document
       .getElementById('btn-cancel-smash')
       ?.addEventListener('click', () => this.cancelSmashAimScreen());
+    document
+      .getElementById('btn-mode-aim')
+      ?.addEventListener('click', () => {
+        this.smashDragMode = 'aim';
+        this.renderUI();
+      });
+    document
+      .getElementById('btn-mode-camera')
+      ?.addEventListener('click', () => {
+        this.smashDragMode = 'camera';
+        this.renderUI();
+      });
+    document
+      .getElementById('btn-reset-tps-cam')
+      ?.addEventListener('click', () => {
+        this.scene3d.resetTpsOrbit();
+      });
     document
       .getElementById('btn-fire-smash')
       ?.addEventListener('click', () => this.firePlayerSmash());

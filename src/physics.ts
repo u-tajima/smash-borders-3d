@@ -2823,7 +2823,7 @@ export class PhysicsWorld {
     // Exact same fixed timestep as live stepPhysicsPhase -> guaranteed 1:1 trajectory match!
     const dtStep = PHYSICS.fixedDt;
     const maxSteps = 135;
-    const reflectStepCount = 24;
+    const reflectStepCount = 34;
     const allPreviewEvents: PhysicsEvent[] = [];
 
     for (let i = 0; i < maxSteps; i++) {

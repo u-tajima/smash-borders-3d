@@ -115,6 +115,10 @@ export class Scene3D {
   private tpsTargetLook = new THREE.Vector3(0, 1.2, 0);
   private tpsAttackerPos = new THREE.Vector3();
   private tpsEnemyPos = new THREE.Vector3();
+  private tpsPivotPos = new THREE.Vector3();
+  private tpsOrbitYaw = 0;
+  private tpsOrbitPitch = 0;
+  private tpsOrbitZoom = 0;
   public cameraLocked = false;
 
   private shakeIntensity = 0;
@@ -252,10 +256,10 @@ export class Scene3D {
       new THREE.BufferGeometry(),
       new THREE.LineDashedMaterial({
         color: 0x93c5fd,
-        dashSize: 0.22,
-        gapSize: 0.26,
+        dashSize: 0.26,
+        gapSize: 0.2,
         transparent: true,
-        opacity: 0.72,
+        opacity: 0.88,
       })
     );
 
@@ -607,7 +611,8 @@ export class Scene3D {
     attackerPos: Vec3,
     targetPos: Vec3,
     aimYaw: number,
-    aimRangeRatio: number = AIM_RANGE.default
+    aimRangeRatio: number = AIM_RANGE.default,
+    hitPivot?: Vec3 | null
   ): void {
     this.cameraMode = 'tps';
     const isPortrait = this.camera.aspect < 0.75;
@@ -691,6 +696,48 @@ export class Scene3D {
         targetPos.z + fwdZ * (lookAhead + 0.4)
       );
     }
+
+    if (hitPivot) {
+      this.tpsPivotPos.set(
+        targetPos.x * 0.45 + hitPivot.x * 0.55,
+        Math.max(0.8, targetPos.y * 0.5 + hitPivot.y * 0.5),
+        targetPos.z * 0.45 + hitPivot.z * 0.55
+      );
+    } else {
+      this.tpsPivotPos.set(
+        targetPos.x * 0.65 + this.tpsTargetLook.x * 0.35,
+        targetPos.y + 0.9,
+        targetPos.z * 0.65 + this.tpsTargetLook.z * 0.35
+      );
+    }
+  }
+
+  public resetTpsOrbit(): void {
+    this.tpsOrbitYaw = 0;
+    this.tpsOrbitPitch = 0;
+    this.tpsOrbitZoom = 0;
+  }
+
+  public hasTpsOrbitOffset(): boolean {
+    return (
+      Math.abs(this.tpsOrbitYaw) > 0.02 ||
+      Math.abs(this.tpsOrbitPitch) > 0.02 ||
+      Math.abs(this.tpsOrbitZoom) > 0.05
+    );
+  }
+
+  public orbitTpsBy(deltaX: number, deltaY: number): void {
+    if (this.cameraMode !== 'tps') return;
+    this.tpsOrbitYaw -= deltaX * 0.0085;
+    this.tpsOrbitPitch = Math.max(
+      -0.24,
+      Math.min(0.95, this.tpsOrbitPitch + deltaY * 0.0065)
+    );
+  }
+
+  public zoomTpsBy(delta: number): void {
+    if (this.cameraMode !== 'tps') return;
+    this.tpsOrbitZoom = Math.max(-3.0, Math.min(13.0, this.tpsOrbitZoom + delta));
   }
 
   public orbitBy(deltaX: number, deltaY: number): void {
@@ -1884,8 +1931,39 @@ export class Scene3D {
       this.currentCamPos.lerp(desiredPos, smooth);
       this.currentLookAt.lerp(desiredLook, smooth);
     } else {
-      this.currentCamPos.lerp(this.tpsTargetPos, smooth);
-      this.currentLookAt.lerp(this.tpsTargetLook, smooth);
+      if (this.hasTpsOrbitOffset()) {
+        const rel = new THREE.Vector3().subVectors(
+          this.tpsTargetPos,
+          this.tpsPivotPos
+        );
+        const baseRadius = Math.max(4.0, rel.length());
+        const baseHoriz = Math.max(0.01, Math.hypot(rel.x, rel.z));
+        const baseYaw = Math.atan2(rel.x, rel.z);
+        const baseElev = Math.atan2(rel.y, baseHoriz);
+
+        const orbitYaw = baseYaw + this.tpsOrbitYaw;
+        const orbitElev = Math.max(
+          0.14,
+          Math.min(1.38, baseElev + this.tpsOrbitPitch)
+        );
+        const orbitRadius = Math.max(
+          4.5,
+          Math.min(24.0, baseRadius + this.tpsOrbitZoom)
+        );
+
+        const horizR = orbitRadius * Math.cos(orbitElev);
+        const orbitedPos = new THREE.Vector3(
+          this.tpsPivotPos.x + horizR * Math.sin(orbitYaw),
+          Math.max(1.8, this.tpsPivotPos.y + orbitRadius * Math.sin(orbitElev)),
+          this.tpsPivotPos.z + horizR * Math.cos(orbitYaw)
+        );
+
+        this.currentCamPos.lerp(orbitedPos, smooth);
+        this.currentLookAt.lerp(this.tpsPivotPos, smooth);
+      } else {
+        this.currentCamPos.lerp(this.tpsTargetPos, smooth);
+        this.currentLookAt.lerp(this.tpsTargetLook, smooth);
+      }
     }
 
     let sx = 0;
